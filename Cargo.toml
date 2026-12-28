@@ -1,0 +1,79 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/zpad-core",
+    "crates/zpad-storage",
+    "crates/zpad-platform",
+    "crates/zpad-app",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+zpad-core = { path = "crates/zpad-core" }
+zpad-storage = { path = "crates/zpad-storage" }
+zpad-platform = { path = "crates/zpad-platform" }
+
+# GPUI Kit 1.2.0 (bundles pinned official gpui = "=0.3.0" + Zed-class Editor, Input, TextView, TitleBar, TabBar, Scrollbar, Theme)
+gpui-kit = { version = "=1.2.0", default-features = false, features = [
+    "gpui-pre",
+    "component",
+    "assets",
+    "tree-sitter",
+    "tree-sitter-bash",
+    "tree-sitter-css",
+    "tree-sitter-diff",
+    "tree-sitter-html",
+    "tree-sitter-javascript",
+    "tree-sitter-markdown",
+    "tree-sitter-markdown-inline",
+    "tree-sitter-python",
+    "tree-sitter-rust",
+    "tree-sitter-sql",
+    "tree-sitter-toml",
+    "tree-sitter-tsx",
+    "tree-sitter-typescript",
+    "tree-sitter-yaml",
+] }
+
+# Core / data
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+encoding_rs = "0.8"
+uuid = { version = "1", features = ["v4", "serde"] }
+rust-embed = "8"
+mimalloc = { version = "0.1", default-features = false }
+dirs = "6"
+open = "5"
+rfd = "0.18"
+tray-icon = "0.29"
+image = { version = "0.25", default-features = false, features = ["png"] }
+raw-window-handle = "0.6"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.dev]
+incremental = true
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true

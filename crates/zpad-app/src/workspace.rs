@@ -1,0 +1,1623 @@
+use gpui_kit::{
+    AppContext as _, ClipboardItem, Context, Entity, FocusHandle, ScrollHandle, Subscription,
+    Window,
+    component::{
+        Theme,
+        input::{EditorState, InputEvent, InputState, TabSize},
+    },
+    px,
+};
+use std::path::PathBuf;
+use zpad_core::{
+    BinEntry, FileEncoding, FileEol, Freshness, LanguageId, Settings, Tab, TabId, TabMeta,
+    TabsIndex, ViewMode, fuzzy_match,
+};
+use zpad_storage::{
+    AppStore, LoadedTabsIndex, SettingsStore, file_mtime_ms, now_ms, read_file_encoded,
+    write_file_encoded,
+};
+
+pub fn language_to_kit_name(lang: LanguageId) -> &'static str {
+    match lang {
+        LanguageId::PlainText => "plaintext",
+        LanguageId::Markdown => "markdown",
+        LanguageId::Json => "json",
+        LanguageId::Toml => "toml",
+        LanguageId::Yaml => "yaml",
+        LanguageId::JavaScript => "javascript",
+        LanguageId::TypeScript => "typescript",
+        LanguageId::Html => "html",
+        LanguageId::Css => "css",
+        LanguageId::Rust => "rust",
+        LanguageId::Python => "python",
+        LanguageId::Shell => "bash",
+        LanguageId::PowerShell => "powershell",
+        LanguageId::Sql => "sql",
+        LanguageId::Diff => "diff",
+    }
+}
+
+pub struct OpenTab {
+    pub meta: TabMeta,
+    pub editor: Entity<EditorState>,
+    pub pristine_content: Option<String>,
+    pub saved_encoding: Option<FileEncoding>,
+    pub saved_eol: Option<FileEol>,
+    pub conflict: bool,
+    pub stale: bool,
+    pub content_dirty_disk: bool,
+    _sub: Subscription,
+}
+
+impl OpenTab {
+    pub fn display_title(&self, cx: &gpui_kit::App) -> String {
+        if let Some(title) = self.meta.title.as_deref().map(str::trim)
+            && !title.is_empty()
+        {
+            return title.to_string();
+        }
+        if let Some(path) = &self.meta.file_path
+            && let Some(name) = path.file_name().and_then(|n| n.to_str())
+        {
+            return name.to_string();
+        }
+        let text = self.editor.read(cx).value();
+        zpad_core::tab::derive_title_from_content(&text).unwrap_or_else(|| "Untitled".to_string())
+    }
+
+    pub fn recompute_dirty(&mut self, cx: &gpui_kit::App) -> bool {
+        if self.meta.is_file_backed() {
+            let text_changed = self
+                .pristine_content
+                .as_deref()
+                .is_some_and(|p| self.editor.read(cx).value().as_ref() != p);
+            let enc_changed = self.meta.file_encoding != self.saved_encoding;
+            let eol_changed = self.meta.file_eol != self.saved_eol;
+            self.meta.is_dirty = text_changed || enc_changed || eol_changed;
+        } else {
+            self.meta.is_dirty = false;
+        }
+        self.meta.is_dirty
+    }
+
+    pub fn to_tab_record(&self, cx: &gpui_kit::App) -> Tab {
+        Tab {
+            meta: self.meta.clone(),
+            content: self.editor.read(cx).value().to_string(),
+            pristine_content: self.pristine_content.clone(),
+            conflict: self.conflict,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaletteKind {
+    Notes,
+    Commands,
+    Recent,
+    Bin,
+    Languages,
+    Encodings,
+    Eols,
+    RenameMeta,
+}
+
+#[derive(Clone)]
+pub struct PaletteItem {
+    pub id: String,
+    pub label: String,
+    pub subtitle: String,
+    pub shortcut: Option<&'static str>,
+    pub badge: Option<String>,
+    pub score: i32,
+}
+
+const WELCOME_NOTE: &str = r#"# Welcome to Z Pad
+
+Native Rust + GPUI Kit editor — Zed-class scrolling, IME, multi-cursor, selection, search, and Tree-sitter highlighting.
+
+## Shortcuts
+| Action | Shortcut |
+| :--- | :--- |
+| New note | `Ctrl+N` |
+| Open file | `Ctrl+O` |
+| Save / Save As | `Ctrl+S` / `F12` |
+| Toggle Markdown Preview | `Ctrl+M` |
+| Find / Replace (native) | `Ctrl+F` / `Ctrl+H` |
+| Notes Browser | `Ctrl+P` |
+| Command Palette | `Ctrl+K` |
+| Recent Files | `Ctrl+R` |
+| Trash Bin (3-day recovery) | `Ctrl+Shift+D` |
+| Rename & Tags | `F2` |
+| Close Tab | `Ctrl+W` |
+| Multi-cursor Next | `Ctrl+D` |
+| Toggle Comment | `Ctrl+/` |
+
+## Try it
+- [x] Crisp native text selection, drag auto-scroll & IME
+- [x] Working scrollbars, soft wrap & window resize
+- [ ] Press `Ctrl+M` to toggle **Markdown Preview**
+- [ ] Press `Ctrl+F` for regex/case/whole-word search
+
+```rust
+fn main() {
+    println!("Z Pad 0.2 — powered by GPUI Kit 1.2");
+}
+```
+"#;
+
+pub struct Workspace {
+    pub store: AppStore,
+    pub settings_store: SettingsStore,
+    pub settings: Settings,
+    pub hwnd: Option<isize>,
+
+    pub tabs: Vec<OpenTab>,
+    pub active_tab_id: Option<TabId>,
+    pub bin_entries: Vec<BinEntry>,
+
+    pub palette: Option<PaletteKind>,
+    pub palette_input: Entity<InputState>,
+    pub palette_selected: usize,
+    pub palette_scroll: ScrollHandle,
+    pub rename_title_input: Entity<InputState>,
+    pub rename_tags_input: Entity<InputState>,
+    pub rename_focus_tags: bool,
+    _input_subs: Vec<Subscription>,
+
+    pub focus_handle: FocusHandle,
+    pub status_flash: Option<String>,
+    pub status_flash_until_ms: Option<u64>,
+    pub pending_persist_at_ms: Option<u64>,
+}
+
+fn create_editor_state(
+    content: &str,
+    lang: LanguageId,
+    readonly: bool,
+    settings: &Settings,
+    tab_id: TabId,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> (Entity<EditorState>, Subscription) {
+    let lang_name = language_to_kit_name(lang);
+    let content_owned = content.to_string();
+    let line_number = settings.line_numbers;
+    let soft_wrap = settings.soft_wrap;
+    let show_ws = settings.show_whitespace;
+
+    let editor = cx.new(|cx| {
+        EditorState::new(window, cx)
+            .language(lang_name)
+            .line_number(line_number)
+            .soft_wrap(soft_wrap)
+            .show_whitespaces(show_ws)
+            .tab_size(TabSize {
+                tab_size: settings.tab_size,
+                hard_tabs: false,
+            })
+            .default_value(content_owned)
+    });
+
+    if readonly {
+        editor.update(cx, |s, cx| s.set_readonly(true, cx));
+    }
+
+    let sub = cx.subscribe(&editor, move |this, _, event: &InputEvent, cx| {
+        if matches!(event, InputEvent::Change) {
+            this.on_editor_changed(tab_id, cx);
+        }
+    });
+
+    (editor, sub)
+}
+
+impl Workspace {
+    pub fn new(
+        startup_file: Option<PathBuf>,
+        hwnd: Option<isize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let store = AppStore::default_location().unwrap_or_else(|_| {
+            AppStore::at(std::env::temp_dir().join("z-pad-gpui-fallback"))
+                .expect("fallback store failed")
+        });
+        let settings_store = SettingsStore::load(store.clone());
+        let settings = settings_store.get();
+
+        let _ = store.clean_expired_bin(now_ms());
+        let bin_entries = store.load_bin_entries();
+
+        let palette_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search…"));
+        let rename_title_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Auto title from first line"));
+        let rename_tags_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("work, todo"));
+
+        let pal_sub = cx.subscribe_in(
+            &palette_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.palette_selected = 0;
+                    this.palette_scroll.scroll_to_item(0);
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.confirm_palette_selection(window, cx);
+                }
+                _ => {}
+            },
+        );
+        let rt_sub = cx.subscribe_in(
+            &rename_title_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.apply_rename_meta(window, cx);
+                }
+            },
+        );
+        let rtag_sub = cx.subscribe_in(
+            &rename_tags_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.apply_rename_meta(window, cx);
+                }
+            },
+        );
+
+        let mut status_flash = None;
+        let loaded_index = match store.load_tabs_index() {
+            LoadedTabsIndex::Clean(idx) => idx,
+            LoadedTabsIndex::Corrupt { index, backup_path } => {
+                status_flash = Some(format!(
+                    "Recovered corrupt tabs.json → {}",
+                    backup_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("backup")
+                ));
+                index
+            }
+        };
+
+        let mut ws = Self {
+            store,
+            settings_store,
+            settings,
+            hwnd,
+            tabs: Vec::new(),
+            active_tab_id: None,
+            bin_entries,
+            palette: None,
+            palette_input,
+            palette_selected: 0,
+            palette_scroll: ScrollHandle::new(),
+            rename_title_input,
+            rename_tags_input,
+            rename_focus_tags: false,
+            _input_subs: vec![pal_sub, rt_sub, rtag_sub],
+            focus_handle: cx.focus_handle(),
+            status_flash,
+            status_flash_until_ms: None,
+            pending_persist_at_ms: None,
+        };
+
+        for meta in loaded_index.tabs {
+            if let Some(path) = &meta.file_path {
+                match read_file_encoded(path) {
+                    Ok(opened) => {
+                        let lang = meta
+                            .language
+                            .unwrap_or_else(|| LanguageId::from_path(path));
+                        let mut m = meta;
+                        m.file_encoding = Some(opened.encoding);
+                        m.file_eol = Some(opened.eol);
+                        m.decoded_lossy = opened.lossy;
+                        let stale = m.synced_mtime.is_some() && opened.mtime != m.synced_mtime;
+                        let conflict = stale && m.is_dirty;
+                        if !conflict {
+                            m.synced_mtime = opened.mtime;
+                            m.is_dirty = false;
+                        }
+                        let (editor, sub) = create_editor_state(
+                            &opened.text,
+                            lang,
+                            opened.lossy,
+                            &ws.settings,
+                            m.id,
+                            window,
+                            cx,
+                        );
+                        ws.tabs.push(OpenTab {
+                            meta: m,
+                            editor,
+                            pristine_content: Some(opened.text),
+                            saved_encoding: Some(opened.encoding),
+                            saved_eol: Some(opened.eol),
+                            conflict,
+                            stale,
+                            content_dirty_disk: false,
+                            _sub: sub,
+                        });
+                    }
+                    Err(_) => {
+                        let cached = ws.store.load_tab_content(meta.id);
+                        let lang = meta.effective_language();
+                        let (editor, sub) = create_editor_state(
+                            &cached,
+                            lang,
+                            meta.decoded_lossy,
+                            &ws.settings,
+                            meta.id,
+                            window,
+                            cx,
+                        );
+                        ws.tabs.push(OpenTab {
+                            meta,
+                            editor,
+                            pristine_content: None,
+                            saved_encoding: None,
+                            saved_eol: None,
+                            conflict: false,
+                            stale: true,
+                            content_dirty_disk: false,
+                            _sub: sub,
+                        });
+                    }
+                }
+            } else {
+                let content = ws.store.load_tab_content(meta.id);
+                let lang = meta.effective_language();
+                let (editor, sub) = create_editor_state(
+                    &content,
+                    lang,
+                    false,
+                    &ws.settings,
+                    meta.id,
+                    window,
+                    cx,
+                );
+                ws.tabs.push(OpenTab {
+                    meta,
+                    editor,
+                    pristine_content: None,
+                    saved_encoding: None,
+                    saved_eol: None,
+                    conflict: false,
+                    stale: false,
+                    content_dirty_disk: false,
+                    _sub: sub,
+                });
+            }
+        }
+
+        ws.active_tab_id = loaded_index
+            .active_tab_id
+            .filter(|id| ws.tabs.iter().any(|t| t.meta.id == *id && t.meta.open))
+            .or_else(|| ws.tabs.iter().find(|t| t.meta.open).map(|t| t.meta.id));
+
+        if ws.tabs.is_empty() {
+            let mut meta = TabMeta::new_internal(now_ms());
+            meta.title = Some("Welcome".to_string());
+            let id = meta.id;
+            let (editor, sub) = create_editor_state(
+                WELCOME_NOTE,
+                LanguageId::Markdown,
+                false,
+                &ws.settings,
+                id,
+                window,
+                cx,
+            );
+            ws.tabs.push(OpenTab {
+                meta,
+                editor,
+                pristine_content: None,
+                saved_encoding: None,
+                saved_eol: None,
+                conflict: false,
+                stale: false,
+                content_dirty_disk: true,
+                _sub: sub,
+            });
+            ws.active_tab_id = Some(id);
+            ws.flush_debounced_now(cx);
+        }
+
+        if let Some(path) = startup_file {
+            ws.open_file_path(path, window, cx);
+        } else {
+            ws.focus_active_editor(window, cx);
+        }
+
+        ws
+    }
+
+    pub fn active_tab(&self) -> Option<&OpenTab> {
+        let id = self.active_tab_id?;
+        self.tabs.iter().find(|t| t.meta.id == id)
+    }
+
+    pub fn active_tab_mut(&mut self) -> Option<&mut OpenTab> {
+        let id = self.active_tab_id?;
+        self.tabs.iter_mut().find(|t| t.meta.id == id)
+    }
+
+    pub fn open_tabs(&self) -> Vec<&OpenTab> {
+        let mut pinned = Vec::new();
+        let mut regular = Vec::new();
+        for t in &self.tabs {
+            if !t.meta.open {
+                continue;
+            }
+            if t.meta.pinned {
+                pinned.push(t);
+            } else {
+                regular.push(t);
+            }
+        }
+        pinned.extend(regular);
+        pinned
+    }
+
+    pub fn focus_active_editor(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.active_tab()
+            && tab.meta.view_mode == ViewMode::Raw
+        {
+            tab.editor.update(cx, |s, cx| s.focus(window, cx));
+        } else {
+            window.focus(&self.focus_handle, cx);
+        }
+    }
+
+    pub fn flash(&mut self, msg: impl Into<String>) {
+        self.status_flash = Some(msg.into());
+        self.status_flash_until_ms = Some(now_ms() + 3200);
+    }
+
+    pub fn expire_flash(&mut self) -> bool {
+        if let Some(until) = self.status_flash_until_ms
+            && now_ms() >= until
+        {
+            self.status_flash = None;
+            self.status_flash_until_ms = None;
+            return true;
+        }
+        false
+    }
+
+    fn on_editor_changed(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+        let now = now_ms();
+        let dirty_changed = if let Some(pos) = self.tabs.iter().position(|t| t.meta.id == tab_id) {
+            let was_dirty = self.tabs[pos].meta.is_dirty;
+            self.tabs[pos].meta.updated_at = now;
+            self.tabs[pos].content_dirty_disk = true;
+            let val = self.tabs[pos].editor.read(cx).value().to_string();
+            let is_dirty = if self.tabs[pos].meta.is_file_backed() {
+                let text_changed = self.tabs[pos]
+                    .pristine_content
+                    .as_deref()
+                    .is_some_and(|p| val != p);
+                let enc_changed =
+                    self.tabs[pos].meta.file_encoding != self.tabs[pos].saved_encoding;
+                let eol_changed = self.tabs[pos].meta.file_eol != self.tabs[pos].saved_eol;
+                text_changed || enc_changed || eol_changed
+            } else {
+                false
+            };
+            self.tabs[pos].meta.is_dirty = is_dirty;
+            was_dirty != is_dirty
+        } else {
+            false
+        };
+        // Debounce disk writes to 350ms (zero synchronous fsync on every keystroke!)
+        self.pending_persist_at_ms = Some(now + 350);
+        if dirty_changed {
+            cx.notify();
+        }
+    }
+
+    pub fn maybe_flush_debounced(&mut self, cx: &gpui_kit::App) -> bool {
+        if let Some(at) = self.pending_persist_at_ms
+            && now_ms() >= at
+        {
+            self.flush_debounced_now(cx);
+            return true;
+        }
+        false
+    }
+
+    pub fn flush_debounced_now(&mut self, cx: &gpui_kit::App) {
+        self.pending_persist_at_ms = None;
+        for tab in &mut self.tabs {
+            if tab.content_dirty_disk {
+                let text = tab.editor.read(cx).value();
+                let _ = self.store.save_tab_content(tab.meta.id, text.as_ref());
+                tab.content_dirty_disk = false;
+            }
+        }
+        self.persist_index();
+    }
+
+    pub fn persist_index(&self) {
+        let index = TabsIndex {
+            tabs: self.tabs.iter().map(|t| t.meta.clone()).collect(),
+            active_tab_id: self.active_tab_id,
+        };
+        let _ = self.store.save_tabs_index(&index);
+    }
+
+    pub fn save_window_bounds(&mut self, window: &Window) {
+        // Never persist minimized or maximized window bounds (fixes (-32000, -32000) bug!)
+        if window.is_maximized() {
+            return;
+        }
+        let b = window.bounds();
+        let x = f32::from(b.origin.x);
+        let y = f32::from(b.origin.y);
+        let w = f32::from(b.size.width);
+        let h = f32::from(b.size.height);
+        if !zpad_platform::windows_shell::is_rect_on_screen(x, y, w, h) {
+            return;
+        }
+        let wb = zpad_core::WindowBounds { x, y, w, h };
+        let _ = self.settings_store.update(|s| s.window_bounds = Some(wb));
+        self.settings = self.settings_store.get();
+    }
+
+    pub fn new_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let meta = TabMeta::new_internal(now_ms());
+        let id = meta.id;
+        let (editor, sub) =
+            create_editor_state("", LanguageId::Markdown, false, &self.settings, id, window, cx);
+        self.tabs.push(OpenTab {
+            meta,
+            editor,
+            pristine_content: None,
+            saved_encoding: None,
+            saved_eol: None,
+            conflict: false,
+            stale: false,
+            content_dirty_disk: true,
+            _sub: sub,
+        });
+        self.active_tab_id = Some(id);
+        self.palette = None;
+        self.flush_debounced_now(cx);
+        self.focus_active_editor(window, cx);
+        cx.notify();
+    }
+
+    pub fn open_file_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(path) = rfd::FileDialog::new().pick_file() {
+            self.open_file_path(path, window, cx);
+        }
+    }
+
+    pub fn open_file_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(idx) = self
+            .tabs
+            .iter()
+            .position(|t| t.meta.file_path.as_ref() == Some(&path))
+        {
+            self.tabs[idx].meta.open = true;
+            self.tabs[idx].meta.closed_at = None;
+            let id = self.tabs[idx].meta.id;
+            self.active_tab_id = Some(id);
+            self.palette = None;
+            self.reconcile_active_tab(window, cx);
+            self.persist_index();
+            self.focus_active_editor(window, cx);
+            cx.notify();
+            return;
+        }
+
+        match read_file_encoded(&path) {
+            Ok(opened) => {
+                let mut meta = TabMeta::new_file_backed(
+                    opened.path.clone(),
+                    opened.encoding,
+                    opened.eol,
+                    opened.lossy,
+                    opened.mtime,
+                    now_ms(),
+                );
+                let lang = meta.effective_language();
+                meta.language = Some(lang);
+                let id = meta.id;
+                let lossy = opened.lossy;
+                let (editor, sub) = create_editor_state(
+                    &opened.text,
+                    lang,
+                    lossy,
+                    &self.settings,
+                    id,
+                    window,
+                    cx,
+                );
+                self.tabs.push(OpenTab {
+                    meta,
+                    editor,
+                    pristine_content: Some(opened.text),
+                    saved_encoding: Some(opened.encoding),
+                    saved_eol: Some(opened.eol),
+                    conflict: false,
+                    stale: false,
+                    content_dirty_disk: true,
+                    _sub: sub,
+                });
+                self.active_tab_id = Some(id);
+                self.palette = None;
+                let _ = self.settings_store.update(|s| s.push_recent_file(path));
+                self.settings = self.settings_store.get();
+                if lossy {
+                    self.flash("Opened read-only (lossy decode) — use Save As (F12) to re-encode");
+                }
+                self.flush_debounced_now(cx);
+                self.focus_active_editor(window, cx);
+            }
+            Err(e) => self.flash(format!("Open failed: {e}")),
+        }
+        cx.notify();
+    }
+
+    pub fn save_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab() else { return };
+        if !tab.meta.is_file_backed() {
+            self.save_active_as(window, cx);
+            return;
+        }
+        if !tab.meta.can_save_in_place() {
+            self.flash("Read-only / lossy file — use Save As (F12)");
+            cx.notify();
+            return;
+        }
+        let path = tab.meta.file_path.clone().unwrap();
+        let encoding = tab.meta.file_encoding.unwrap();
+        let eol = tab.meta.file_eol.unwrap();
+        let text = tab.editor.read(cx).value().to_string();
+
+        match write_file_encoded(&path, &text, encoding, eol) {
+            Ok(res) => {
+                if let Some(t) = self.active_tab_mut() {
+                    t.meta.synced_mtime = res.mtime;
+                    t.meta.is_dirty = false;
+                    t.saved_encoding = Some(encoding);
+                    t.saved_eol = Some(eol);
+                    t.conflict = false;
+                    t.stale = false;
+                    t.pristine_content = Some(text);
+                }
+                self.persist_index();
+                if res.lossy {
+                    self.flash("Saved with lossy character substitution (Windows-1252)");
+                } else {
+                    self.flash(format!(
+                        "Saved {}",
+                        path.file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("file")
+                    ));
+                }
+            }
+            Err(e) => self.flash(format!("Save failed: {e}")),
+        }
+        cx.notify();
+    }
+
+    pub fn save_active_as(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let default_name = self
+            .active_tab()
+            .map(|t| t.display_title(cx))
+            .unwrap_or_else(|| "note.md".to_string());
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name(default_name)
+            .save_file()
+        else {
+            return;
+        };
+        let Some(tab) = self.active_tab() else { return };
+        let encoding = tab.meta.file_encoding.unwrap_or(FileEncoding::Utf8);
+        let eol = tab.meta.file_eol.unwrap_or(FileEol::Lf);
+        let text = tab.editor.read(cx).value().to_string();
+        match write_file_encoded(&path, &text, encoding, eol) {
+            Ok(res) => {
+                let lang = LanguageId::from_path(&path);
+                let lang_name = language_to_kit_name(lang);
+                if let Some(t) = self.active_tab_mut() {
+                    t.meta.file_path = Some(path.clone());
+                    t.meta.file_encoding = Some(encoding);
+                    t.meta.file_eol = Some(eol);
+                    t.saved_encoding = Some(encoding);
+                    t.saved_eol = Some(eol);
+                    t.meta.language = Some(lang);
+                    t.meta.decoded_lossy = false;
+                    t.meta.synced_mtime = res.mtime;
+                    t.meta.is_dirty = false;
+                    t.conflict = false;
+                    t.stale = false;
+                    t.pristine_content = Some(text);
+                    t.editor.update(cx, |s, cx| {
+                        s.set_readonly(false, cx);
+                        s.set_highlighter(lang_name, cx);
+                    });
+                }
+                let _ = self.settings_store.update(|s| s.push_recent_file(path.clone()));
+                self.settings = self.settings_store.get();
+                self.persist_index();
+                if res.lossy {
+                    self.flash("Saved with lossy character substitution");
+                } else {
+                    self.flash(format!(
+                        "Saved as {}",
+                        path.file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("file")
+                    ));
+                }
+                self.focus_active_editor(window, cx);
+            }
+            Err(e) => self.flash(format!("Save As failed: {e}")),
+        }
+        cx.notify();
+    }
+
+    pub fn reconcile_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab() else { return };
+        let Some(path) = tab.meta.file_path.clone() else {
+            return;
+        };
+        let observed = file_mtime_ms(&path);
+        let freshness =
+            zpad_core::compute_freshness(tab.meta.is_dirty, tab.meta.synced_mtime, observed);
+        match freshness {
+            Freshness::InSync | Freshness::LocalOnly => {
+                if let Some(t) = self.active_tab_mut() {
+                    t.stale = false;
+                    t.conflict = false;
+                }
+            }
+            Freshness::Conflict => {
+                if let Some(t) = self.active_tab_mut() {
+                    t.stale = true;
+                    t.conflict = true;
+                }
+                self.flash("File changed on disk — resolve conflict above");
+            }
+            Freshness::Stale => {
+                // Reload silently only when clean
+                if let Ok(opened) = read_file_encoded(&path) {
+                    if let Some(t) = self.active_tab_mut() {
+                        let text_for_ed = opened.text.clone();
+                        t.meta.file_encoding = Some(opened.encoding);
+                        t.meta.file_eol = Some(opened.eol);
+                        t.saved_encoding = Some(opened.encoding);
+                        t.saved_eol = Some(opened.eol);
+                        t.meta.decoded_lossy = opened.lossy;
+                        t.meta.synced_mtime = opened.mtime;
+                        t.meta.is_dirty = false;
+                        t.pristine_content = Some(opened.text);
+                        t.stale = false;
+                        t.conflict = false;
+                        t.editor.update(cx, |s, cx| {
+                            s.set_readonly(opened.lossy, cx);
+                            s.set_value(text_for_ed, window, cx);
+                        });
+                    }
+                    self.persist_index();
+                }
+            }
+            Freshness::Unknown => {}
+        }
+    }
+
+    pub fn reload_active_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.active_tab().and_then(|t| t.meta.file_path.clone()) else {
+            return;
+        };
+        match read_file_encoded(&path) {
+            Ok(opened) => {
+                if let Some(t) = self.active_tab_mut() {
+                    let text_for_ed = opened.text.clone();
+                    t.meta.file_encoding = Some(opened.encoding);
+                    t.meta.file_eol = Some(opened.eol);
+                    t.saved_encoding = Some(opened.encoding);
+                    t.saved_eol = Some(opened.eol);
+                    t.meta.decoded_lossy = opened.lossy;
+                    t.meta.synced_mtime = opened.mtime;
+                    t.meta.is_dirty = false;
+                    t.pristine_content = Some(opened.text);
+                    t.stale = false;
+                    t.conflict = false;
+                    t.editor.update(cx, |s, cx| {
+                        s.set_readonly(opened.lossy, cx);
+                        s.set_value(text_for_ed, window, cx);
+                    });
+                }
+                self.persist_index();
+                self.flash("Reloaded from disk");
+            }
+            Err(e) => self.flash(format!("Reload failed: {e}")),
+        }
+        cx.notify();
+    }
+
+    /// ADR-0005: Flush dirty file-backed tabs, skipping conflicted tabs safely.
+    pub fn flush_all_before_quit(&mut self, cx: &gpui_kit::App) {
+        self.flush_debounced_now(cx);
+        let mut failed: Vec<String> = Vec::new();
+        for tab in &mut self.tabs {
+            if !tab.meta.is_file_backed() || !tab.meta.is_dirty || !tab.meta.can_save_in_place() {
+                continue;
+            }
+            let path = tab.meta.file_path.clone().unwrap();
+            let observed = file_mtime_ms(&path);
+            if zpad_core::compute_freshness(tab.meta.is_dirty, tab.meta.synced_mtime, observed)
+                == Freshness::Conflict
+            {
+                tab.conflict = true;
+                tab.stale = true;
+                continue;
+            }
+            let enc = tab.meta.file_encoding.unwrap();
+            let eol = tab.meta.file_eol.unwrap();
+            let text = tab.editor.read(cx).value().to_string();
+            match write_file_encoded(&path, &text, enc, eol) {
+                Ok(res) => {
+                    tab.meta.synced_mtime = res.mtime;
+                    tab.meta.is_dirty = false;
+                    tab.saved_encoding = Some(enc);
+                    tab.saved_eol = Some(eol);
+                    tab.pristine_content = Some(text);
+                    tab.stale = false;
+                    tab.conflict = false;
+                }
+                Err(_) => failed.push(tab.display_title(cx)),
+            }
+        }
+        self.persist_index();
+        if !failed.is_empty() {
+            self.flash(format!("Flush failed: {}", failed.join(", ")));
+        }
+    }
+
+    pub fn select_tab(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.meta.id == id) {
+            t.meta.open = true;
+            t.meta.closed_at = None;
+            self.active_tab_id = Some(id);
+            self.palette = None;
+            self.reconcile_active_tab(window, cx);
+            self.persist_index();
+            self.focus_active_editor(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// Safely closes a tab: refuses to silently drop a conflicted or failed-flush file-backed tab!
+    pub fn close_tab(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pos) = self.tabs.iter().position(|t| t.meta.id == id) else {
+            return;
+        };
+        if self.tabs[pos].meta.is_file_backed() {
+            if self.tabs[pos].conflict {
+                self.active_tab_id = Some(id);
+                self.flash("Resolve conflict before closing (Keep mine / Reload / Save As)");
+                cx.notify();
+                return;
+            }
+            if self.tabs[pos].meta.is_dirty && self.tabs[pos].meta.can_save_in_place() {
+                let path = self.tabs[pos].meta.file_path.clone().unwrap();
+                let observed = file_mtime_ms(&path);
+                if zpad_core::compute_freshness(
+                    self.tabs[pos].meta.is_dirty,
+                    self.tabs[pos].meta.synced_mtime,
+                    observed,
+                ) == Freshness::Conflict
+                {
+                    self.tabs[pos].conflict = true;
+                    self.tabs[pos].stale = true;
+                    self.active_tab_id = Some(id);
+                    self.flash("File changed on disk — resolve conflict before closing");
+                    cx.notify();
+                    return;
+                }
+                let enc = self.tabs[pos].meta.file_encoding.unwrap();
+                let eol = self.tabs[pos].meta.file_eol.unwrap();
+                let text = self.tabs[pos].editor.read(cx).value().to_string();
+                if let Err(e) = write_file_encoded(&path, &text, enc, eol) {
+                    self.active_tab_id = Some(id);
+                    self.flash(format!("Save failed — tab kept open: {e}"));
+                    cx.notify();
+                    return;
+                }
+            }
+            let _ = self.store.delete_tab_content(id);
+            self.tabs.remove(pos);
+        } else {
+            self.flush_debounced_now(cx);
+            self.tabs[pos].meta.open = false;
+            self.tabs[pos].meta.closed_at = Some(now_ms());
+        }
+
+        if self.active_tab_id == Some(id) {
+            self.active_tab_id = self.open_tabs().first().map(|t| t.meta.id);
+        }
+        if self.open_tabs().is_empty() {
+            self.new_note(window, cx);
+        } else {
+            self.persist_index();
+            self.focus_active_editor(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn close_other_tabs_except(
+        &mut self,
+        keep_id: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ids: Vec<TabId> = self
+            .open_tabs()
+            .into_iter()
+            .map(|t| t.meta.id)
+            .filter(|id| *id != keep_id)
+            .collect();
+        for id in ids {
+            self.close_tab(id, window, cx);
+        }
+    }
+
+    pub fn close_right_tabs(
+        &mut self,
+        anchor_id: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let open: Vec<TabId> = self.open_tabs().into_iter().map(|t| t.meta.id).collect();
+        let Some(idx) = open.iter().position(|id| *id == anchor_id) else {
+            return;
+        };
+        for id in open.into_iter().skip(idx + 1) {
+            self.close_tab(id, window, cx);
+        }
+    }
+
+    pub fn reorder_open_tab(&mut self, from_open_idx: usize, to_open_idx: usize) {
+        let open_ids: Vec<TabId> = self.open_tabs().into_iter().map(|t| t.meta.id).collect();
+        let (Some(&drag_id), Some(&target_id)) =
+            (open_ids.get(from_open_idx), open_ids.get(to_open_idx))
+        else {
+            return;
+        };
+        if drag_id == target_id {
+            return;
+        }
+        let Some(from) = self.tabs.iter().position(|t| t.meta.id == drag_id) else {
+            return;
+        };
+        let Some(to) = self.tabs.iter().position(|t| t.meta.id == target_id) else {
+            return;
+        };
+        // Keep pinned and unpinned groups separated
+        if self.tabs[from].meta.pinned != self.tabs[to].meta.pinned {
+            return;
+        }
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        self.persist_index();
+    }
+
+    pub fn toggle_pin(&mut self, id: TabId) {
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.meta.id == id) {
+            t.meta.pinned = !t.meta.pinned;
+            let pinned = t.meta.pinned;
+            self.flash(if pinned { "Pinned tab" } else { "Unpinned tab" });
+        }
+        self.persist_index();
+    }
+
+    pub fn reveal_tab_in_explorer(&mut self, id: TabId) {
+        let Some(path) = self
+            .tabs
+            .iter()
+            .find(|t| t.meta.id == id)
+            .and_then(|t| t.meta.file_path.clone())
+        else {
+            self.flash("Internal note has no file on disk");
+            return;
+        };
+        #[cfg(target_os = "windows")]
+        {
+            let _ = std::process::Command::new("explorer")
+                .arg(format!("/select,{}", path.display()))
+                .spawn();
+        }
+    }
+
+    pub fn copy_tab_path(&mut self, id: TabId, cx: &mut Context<Self>) {
+        if let Some(path) = self
+            .tabs
+            .iter()
+            .find(|t| t.meta.id == id)
+            .and_then(|t| t.meta.file_path.as_ref())
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(path.display().to_string()));
+            self.flash("Copied file path");
+        }
+    }
+
+    pub fn delete_to_bin(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pos) = self.tabs.iter().position(|t| t.meta.id == id) else {
+            return;
+        };
+        if self.tabs[pos].meta.is_file_backed() {
+            self.close_tab(id, window, cx);
+            return;
+        }
+        let rec = self.tabs[pos].to_tab_record(cx);
+        let _ = self.store.save_to_bin(&rec);
+        let _ = self.store.delete_tab_content(id);
+        self.tabs.remove(pos);
+        self.bin_entries = self.store.load_bin_entries();
+        if self.active_tab_id == Some(id) {
+            self.active_tab_id = self.open_tabs().first().map(|t| t.meta.id);
+        }
+        if self.open_tabs().is_empty() {
+            self.new_note(window, cx);
+        } else {
+            self.persist_index();
+            self.focus_active_editor(window, cx);
+        }
+        self.flash("Moved note to Trash Bin (3-day recovery)");
+        cx.notify();
+    }
+
+    pub fn restore_from_bin(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(idx) = self.bin_entries.iter().position(|e| e.id == id) else {
+            return;
+        };
+        let entry = self.bin_entries.remove(idx);
+        let _ = self.store.delete_bin_entry(id);
+        let mut meta = TabMeta::new_internal(entry.original_created_at);
+        meta.id = entry.id;
+        meta.title = entry.title;
+        meta.tags = entry.tags;
+        meta.view_mode = entry.view_mode;
+        let (editor, sub) = create_editor_state(
+            &entry.content,
+            LanguageId::Markdown,
+            false,
+            &self.settings,
+            meta.id,
+            window,
+            cx,
+        );
+        self.tabs.push(OpenTab {
+            meta,
+            editor,
+            pristine_content: None,
+            saved_encoding: None,
+            saved_eol: None,
+            conflict: false,
+            stale: false,
+            content_dirty_disk: true,
+            _sub: sub,
+        });
+        self.active_tab_id = Some(id);
+        self.palette = None;
+        self.flush_debounced_now(cx);
+        self.focus_active_editor(window, cx);
+        self.flash("Restored note from Trash Bin");
+        cx.notify();
+    }
+
+    pub fn cycle_tab(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let open: Vec<TabId> = self.open_tabs().into_iter().map(|t| t.meta.id).collect();
+        if open.len() <= 1 {
+            return;
+        }
+        let cur = self
+            .active_tab_id
+            .and_then(|id| open.iter().position(|x| *x == id))
+            .unwrap_or(0);
+        let next = (cur as isize + delta).rem_euclid(open.len() as isize) as usize;
+        self.select_tab(open[next], window, cx);
+    }
+
+    pub fn toggle_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.active_tab_mut() {
+            if !tab.meta.can_preview() {
+                self.flash("Preview is available for Markdown notes/files only");
+                cx.notify();
+                return;
+            }
+            tab.meta.view_mode = tab.meta.view_mode.toggle();
+        }
+        self.persist_index();
+        self.focus_active_editor(window, cx);
+        cx.notify();
+    }
+
+    pub fn cycle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = self.settings.theme.next();
+        let _ = self.settings_store.update(|s| s.theme = next);
+        self.settings = self.settings_store.get();
+        crate::apply_kit_theme(
+            next,
+            &self.settings.ui_font_family,
+            &self.settings.mono_font_family,
+            self.settings.font_size,
+            Some(window),
+            cx,
+        );
+        #[cfg(target_os = "windows")]
+        if let Some(hwnd) = self.hwnd {
+            zpad_platform::windows_shell::apply_window_theme(hwnd, Theme::global(cx).is_dark());
+        }
+        self.flash(format!("Theme: {}", next.display_label()));
+        cx.notify();
+    }
+
+    pub fn apply_editor_setting(&mut self, which: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = self.settings_store.update(|s| match which {
+            "wrap" => s.soft_wrap = !s.soft_wrap,
+            "numbers" => s.line_numbers = !s.line_numbers,
+            "whitespace" => s.show_whitespace = !s.show_whitespace,
+            _ => {}
+        });
+        self.settings = self.settings_store.get();
+        let wrap = self.settings.soft_wrap;
+        let nums = self.settings.line_numbers;
+        let ws = self.settings.show_whitespace;
+        for tab in &self.tabs {
+            tab.editor.update(cx, |s, cx| match which {
+                "wrap" => s.set_soft_wrap(wrap, window, cx),
+                "numbers" => s.set_line_number(nums, window, cx),
+                "whitespace" => s.set_show_whitespaces(ws, window, cx),
+                _ => {}
+            });
+        }
+        cx.notify();
+    }
+
+    pub fn adjust_zoom(&mut self, delta: f32, reset: bool, cx: &mut Context<Self>) {
+        let _ = self.settings_store.update(|s| {
+            if reset {
+                s.font_size = Settings::default().font_size;
+            } else {
+                s.font_size += delta;
+            }
+            s.clamp_font_size();
+        });
+        self.settings = self.settings_store.get();
+        Theme::global_mut(cx).mono_font_size = px(self.settings.font_size);
+        self.flash(format!("Font size: {:.1}px", self.settings.font_size));
+        cx.notify();
+    }
+
+    pub fn open_palette(&mut self, kind: PaletteKind, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette == Some(kind) {
+            self.palette = None;
+            self.focus_active_editor(window, cx);
+            cx.notify();
+            return;
+        }
+        if kind == PaletteKind::Bin {
+            self.bin_entries = self.store.load_bin_entries();
+        }
+        if kind == PaletteKind::RenameMeta {
+            let (title, tags) = self
+                .active_tab()
+                .map(|t| (t.meta.title.clone().unwrap_or_default(), t.meta.tags.join(", ")))
+                .unwrap_or_default();
+            self.rename_title_input
+                .update(cx, |s, cx| s.set_value(title, window, cx));
+            self.rename_tags_input
+                .update(cx, |s, cx| s.set_value(tags, window, cx));
+            self.palette = Some(kind);
+            self.rename_focus_tags = false;
+            self.rename_title_input
+                .update(cx, |s, cx| s.focus(window, cx));
+            cx.notify();
+            return;
+        }
+        self.palette = Some(kind);
+        self.palette_selected = 0;
+        self.palette_scroll.scroll_to_item(0);
+        self.palette_input
+            .update(cx, |s, cx| {
+                s.set_value("", window, cx);
+                s.focus(window, cx);
+            });
+        cx.notify();
+    }
+
+    pub fn toggle_rename_field_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.rename_focus_tags = !self.rename_focus_tags;
+        if self.rename_focus_tags {
+            self.rename_tags_input
+                .update(cx, |s, cx| s.focus(window, cx));
+        } else {
+            self.rename_title_input
+                .update(cx, |s, cx| s.focus(window, cx));
+        }
+    }
+
+    pub fn toggle_preview_task(
+        &mut self,
+        tab_id: TabId,
+        marker_range: std::ops::Range<usize>,
+        checked: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.iter().find(|t| t.meta.id == tab_id) else {
+            return;
+        };
+        if tab.meta.decoded_lossy {
+            self.flash("Read-only file — checkbox change blocked");
+            cx.notify();
+            return;
+        }
+        let current = tab.editor.read(cx).value().to_string();
+        if marker_range.start <= marker_range.end
+            && marker_range.end <= current.len()
+            && current.is_char_boundary(marker_range.start)
+            && current.is_char_boundary(marker_range.end)
+        {
+            let replacement = if checked { "[x]" } else { "[ ]" };
+            let mut next = String::with_capacity(current.len());
+            next.push_str(&current[..marker_range.start]);
+            next.push_str(replacement);
+            next.push_str(&current[marker_range.end..]);
+            tab.editor.update(cx, |s, cx| {
+                s.set_value(next, window, cx);
+            });
+            self.on_editor_changed(tab_id, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn apply_rename_meta(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let title = self.rename_title_input.read(cx).value().trim().to_string();
+        let tags: Vec<String> = self
+            .rename_tags_input
+            .read(cx)
+            .value()
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        if let Some(tab) = self.active_tab_mut() {
+            tab.meta.title = (!title.is_empty()).then_some(title);
+            tab.meta.tags = tags;
+            tab.meta.updated_at = now_ms();
+        }
+        self.palette = None;
+        self.persist_index();
+        self.focus_active_editor(window, cx);
+        cx.notify();
+    }
+
+    pub fn filtered_palette_items(&self, cx: &gpui_kit::App) -> Vec<PaletteItem> {
+        let Some(kind) = self.palette else {
+            return Vec::new();
+        };
+        let q = self.palette_input.read(cx).value();
+        let q = q.as_ref();
+        let mut items: Vec<PaletteItem> = match kind {
+            PaletteKind::Notes => self
+                .tabs
+                .iter()
+                .filter_map(|t| {
+                    let title = t.display_title(cx);
+                    let sub = t
+                        .meta
+                        .file_path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| {
+                            if t.meta.tags.is_empty() {
+                                if t.meta.open {
+                                    "Open note".to_string()
+                                } else {
+                                    "Draft note".to_string()
+                                }
+                            } else {
+                                t.meta
+                                    .tags
+                                    .iter()
+                                    .map(|g| format!("#{g}"))
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                            }
+                        });
+                    let m = fuzzy_match(q, &format!("{title} {sub}"))?;
+                    Some(PaletteItem {
+                        id: t.meta.id.to_string(),
+                        label: title,
+                        subtitle: sub,
+                        shortcut: None,
+                        badge: t
+                            .meta
+                            .pinned
+                            .then(|| "Pinned".into())
+                            .or_else(|| (!t.meta.open).then(|| "Draft".into())),
+                        score: m.score + if t.meta.pinned { 5 } else { 0 },
+                    })
+                })
+                .collect(),
+            PaletteKind::Commands => {
+                let cmds: &[(&str, &str, &str, Option<&'static str>)] = &[
+                    ("new", "New Note", "Create internal markdown note", Some("Ctrl+N")),
+                    ("open", "Open File…", "Open a file from disk", Some("Ctrl+O")),
+                    ("save", "Save", "Write current file to disk", Some("Ctrl+S")),
+                    ("save_as", "Save As…", "Save to a new path", Some("F12")),
+                    ("preview", "Toggle Markdown Preview", "Swap Raw ↔ Rendered Markdown", Some("Ctrl+M")),
+                    ("pin", "Toggle Pin Tab", "Pin or unpin active tab", None),
+                    ("rename", "Rename & Tags", "Edit note title and tags", Some("F2")),
+                    ("close", "Close Tab", "Close active tab", Some("Ctrl+W")),
+                    ("close_others", "Close Other Tabs", "Keep only active tab open", None),
+                    ("delete", "Delete Note to Trash Bin", "3-day recoverable bin", Some("Ctrl+Shift+Backspace")),
+                    ("theme", "Cycle Theme (System / Dark / Light)", "Switch theme mode", None),
+                    ("wrap", "Toggle Soft Wrap", "Wrap long lines", None),
+                    ("numbers", "Toggle Line Numbers", "Show or hide gutter", None),
+                    ("whitespace", "Toggle Whitespace", "Show spaces and tabs", None),
+                    ("lang", "Change Language", "Syntax highlighting mode", None),
+                    ("enc", "Change Encoding", "Re-encode file on next save", None),
+                    ("eol", "Change Line Ending", "LF / CRLF / CR", None),
+                    ("bin", "Open Trash Bin", "Restore deleted notes", Some("Ctrl+Shift+D")),
+                    ("recent", "Open Recent Files", "Jump to recently opened file", Some("Ctrl+R")),
+                    ("reload", "Reload from Disk", "Discard local edits and re-read", None),
+                    ("zoom_in", "Zoom In", "Increase editor font size", Some("Ctrl+=")),
+                    ("zoom_out", "Zoom Out", "Decrease editor font size", Some("Ctrl+-")),
+                    ("zoom_reset", "Reset Zoom", "Restore default font size", Some("Ctrl+0")),
+                    ("quit", "Quit Z Pad", "Flush dirty files and exit", Some("Ctrl+Q")),
+                ];
+                cmds.iter()
+                    .filter_map(|(id, label, sub, sc)| {
+                        let m = fuzzy_match(q, &format!("{label} {sub}"))?;
+                        Some(PaletteItem {
+                            id: (*id).to_string(),
+                            label: (*label).to_string(),
+                            subtitle: (*sub).to_string(),
+                            shortcut: *sc,
+                            badge: None,
+                            score: m.score,
+                        })
+                    })
+                    .collect()
+            }
+            PaletteKind::Recent => self
+                .settings
+                .recent_files
+                .iter()
+                .filter_map(|p| {
+                    let label = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("file")
+                        .to_string();
+                    let sub = p.display().to_string();
+                    let m = fuzzy_match(q, &sub)?;
+                    Some(PaletteItem {
+                        id: sub.clone(),
+                        label,
+                        subtitle: sub,
+                        shortcut: None,
+                        badge: None,
+                        score: m.score,
+                    })
+                })
+                .collect(),
+            PaletteKind::Bin => self
+                .bin_entries
+                .iter()
+                .filter_map(|e| {
+                    let title = e.display_title();
+                    let m = fuzzy_match(q, &title)?;
+                    Some(PaletteItem {
+                        id: e.id.to_string(),
+                        label: title,
+                        subtitle: "Enter to restore".to_string(),
+                        shortcut: None,
+                        badge: Some("Trash".into()),
+                        score: m.score,
+                    })
+                })
+                .collect(),
+            PaletteKind::Languages => LanguageId::ALL
+                .iter()
+                .filter_map(|lang| {
+                    let label = lang.display_name().to_string();
+                    let m = fuzzy_match(q, &label)?;
+                    Some(PaletteItem {
+                        id: format!("{lang:?}"),
+                        label,
+                        subtitle: "Set syntax language".to_string(),
+                        shortcut: None,
+                        badge: None,
+                        score: m.score,
+                    })
+                })
+                .collect(),
+            PaletteKind::Encodings => FileEncoding::ALL
+                .iter()
+                .filter_map(|enc| {
+                    let label = enc.display_label().to_string();
+                    let m = fuzzy_match(q, &label)?;
+                    Some(PaletteItem {
+                        id: enc.as_str().to_string(),
+                        label,
+                        subtitle: "Set save encoding".to_string(),
+                        shortcut: None,
+                        badge: None,
+                        score: m.score,
+                    })
+                })
+                .collect(),
+            PaletteKind::Eols => FileEol::ALL
+                .iter()
+                .filter_map(|eol| {
+                    let label = eol.display_label().to_string();
+                    let m = fuzzy_match(q, &label)?;
+                    Some(PaletteItem {
+                        id: eol.as_str().to_string(),
+                        label,
+                        subtitle: "Set line ending style".to_string(),
+                        shortcut: None,
+                        badge: None,
+                        score: m.score,
+                    })
+                })
+                .collect(),
+            PaletteKind::RenameMeta => Vec::new(),
+        };
+        items.sort_by_key(|a| std::cmp::Reverse(a.score));
+        items
+    }
+
+    fn confirm_palette_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items = self.filtered_palette_items(cx);
+        if let Some(item) = items.get(self.palette_selected) {
+            let id = item.id.clone();
+            self.execute_palette_item(&id, window, cx);
+        }
+    }
+
+    pub fn execute_palette_item(
+        &mut self,
+        item_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(kind) = self.palette else { return };
+        match kind {
+            PaletteKind::Notes => {
+                if let Ok(uuid) = uuid::Uuid::parse_str(item_id) {
+                    self.select_tab(TabId(uuid), window, cx);
+                }
+            }
+            PaletteKind::Recent => self.open_file_path(PathBuf::from(item_id), window, cx),
+            PaletteKind::Bin => {
+                if let Ok(uuid) = uuid::Uuid::parse_str(item_id) {
+                    self.restore_from_bin(TabId(uuid), window, cx);
+                }
+            }
+            PaletteKind::Languages => {
+                if let Some(lang) = LanguageId::ALL
+                    .iter()
+                    .copied()
+                    .find(|l| format!("{l:?}") == item_id)
+                {
+                    let kit_name = language_to_kit_name(lang);
+                    if let Some(tab) = self.active_tab_mut() {
+                        tab.meta.language = Some(lang);
+                        tab.editor.update(cx, |s, cx| s.set_highlighter(kit_name, cx));
+                        if !lang.supports_preview() {
+                            tab.meta.view_mode = ViewMode::Raw;
+                        }
+                    }
+                    self.palette = None;
+                    self.persist_index();
+                    self.focus_active_editor(window, cx);
+                    cx.notify();
+                }
+            }
+            PaletteKind::Encodings => {
+                if let Some(enc) = FileEncoding::parse_strict(item_id) {
+                    if let Some(tab) = self.active_tab_mut() {
+                        if tab.meta.decoded_lossy {
+                            self.flash("Lossy file is read-only — use Save As (F12)");
+                        } else {
+                            tab.meta.file_encoding = Some(enc);
+                            tab.recompute_dirty(cx);
+                            self.flash(format!("Encoding set to {}", enc.display_label()));
+                        }
+                    }
+                    self.palette = None;
+                    self.persist_index();
+                    self.focus_active_editor(window, cx);
+                    cx.notify();
+                }
+            }
+            PaletteKind::Eols => {
+                if let Some(eol) = FileEol::parse_strict(item_id) {
+                    if let Some(tab) = self.active_tab_mut() {
+                        if tab.meta.decoded_lossy {
+                            self.flash("Lossy file is read-only — use Save As (F12)");
+                        } else {
+                            tab.meta.file_eol = Some(eol);
+                            tab.recompute_dirty(cx);
+                            self.flash(format!("Line ending set to {}", eol.display_label()));
+                        }
+                    }
+                    self.palette = None;
+                    self.persist_index();
+                    self.focus_active_editor(window, cx);
+                    cx.notify();
+                }
+            }
+            PaletteKind::Commands => {
+                self.palette = None;
+                match item_id {
+                    "new" => self.new_note(window, cx),
+                    "open" => self.open_file_dialog(window, cx),
+                    "save" => self.save_active(window, cx),
+                    "save_as" => self.save_active_as(window, cx),
+                    "preview" => self.toggle_preview(window, cx),
+                    "pin" => {
+                        if let Some(id) = self.active_tab_id {
+                            self.toggle_pin(id);
+                        }
+                        self.focus_active_editor(window, cx);
+                    }
+                    "rename" => self.open_palette(PaletteKind::RenameMeta, window, cx),
+                    "close" => {
+                        if let Some(id) = self.active_tab_id {
+                            self.close_tab(id, window, cx);
+                        }
+                    }
+                    "close_others" => {
+                        if let Some(id) = self.active_tab_id {
+                            self.close_other_tabs_except(id, window, cx);
+                        }
+                    }
+                    "delete" => {
+                        if let Some(id) = self.active_tab_id {
+                            self.delete_to_bin(id, window, cx);
+                        }
+                    }
+                    "theme" => self.cycle_theme(window, cx),
+                    "wrap" => self.apply_editor_setting("wrap", window, cx),
+                    "numbers" => self.apply_editor_setting("numbers", window, cx),
+                    "whitespace" => self.apply_editor_setting("whitespace", window, cx),
+                    "lang" => self.open_palette(PaletteKind::Languages, window, cx),
+                    "enc" => self.open_palette(PaletteKind::Encodings, window, cx),
+                    "eol" => self.open_palette(PaletteKind::Eols, window, cx),
+                    "bin" => self.open_palette(PaletteKind::Bin, window, cx),
+                    "recent" => self.open_palette(PaletteKind::Recent, window, cx),
+                    "reload" => self.reload_active_from_disk(window, cx),
+                    "zoom_in" => self.adjust_zoom(1.0, false, cx),
+                    "zoom_out" => self.adjust_zoom(-1.0, false, cx),
+                    "zoom_reset" => self.adjust_zoom(0.0, true, cx),
+                    "quit" => {
+                        self.save_window_bounds(window);
+                        self.flush_all_before_quit(cx);
+                        cx.quit();
+                    }
+                    _ => {}
+                }
+                cx.notify();
+            }
+            PaletteKind::RenameMeta => {}
+        }
+    }
+}

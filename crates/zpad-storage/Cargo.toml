@@ -1,0 +1,12 @@
+[package]
+name = "zpad-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zpad-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+encoding_rs.workspace = true
+dirs.workspace = true

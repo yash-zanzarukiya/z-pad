@@ -1,0 +1,325 @@
+mod actions;
+mod render;
+mod workspace;
+mod zed_theme;
+
+use actions::*;
+use gpui_kit::{
+    App, AppContext as _, Bounds, KeyBinding, QuitMode, Window, WindowBounds, WindowOptions,
+    component::{Theme, TitleBar},
+    point, px, size,
+};
+use mimalloc::MiMalloc;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use rust_embed::RustEmbed;
+use std::borrow::Cow;
+use std::sync::mpsc;
+use std::time::Duration;
+use workspace::Workspace;
+use zpad_core::{KeymapConfig, ThemeMode};
+use zpad_platform::windows_shell::{ShellEvent, ensure_single_instance};
+
+#[global_allocator]
+static GLOBAL: MiMalloc = MiMalloc;
+
+#[derive(RustEmbed)]
+#[folder = "../../assets"]
+struct AppAssets;
+
+fn load_embedded_fonts(cx: &App) {
+    let mut fonts: Vec<Cow<'static, [u8]>> = Vec::new();
+    for path in [
+        "fonts/GeistSans-Variable.woff2",
+        "fonts/GeistMono-Variable.woff2",
+    ] {
+        if let Some(file) = AppAssets::get(path) {
+            fonts.push(file.data);
+        }
+    }
+    if !fonts.is_empty() {
+        let _ = cx.text_system().add_fonts(fonts);
+    }
+}
+
+pub fn apply_kit_theme(
+    mode: ThemeMode,
+    ui_font: &str,
+    mono_font: &str,
+    mono_font_size: f32,
+    window: Option<&mut Window>,
+    cx: &mut App,
+) {
+    zed_theme::install_and_apply(mode, ui_font, mono_font, mono_font_size, window, cx);
+}
+
+fn bind_keys_with_overrides(cx: &mut App, overrides: &KeymapConfig) {
+    let mut bindings = vec![
+        KeyBinding::new("ctrl-n", NewNote, None),
+        KeyBinding::new("ctrl-o", OpenFile, None),
+        KeyBinding::new("ctrl-s", SaveFile, None),
+        KeyBinding::new("f12", SaveFileAs, None),
+        KeyBinding::new("ctrl-w", CloseTab, None),
+        KeyBinding::new("ctrl-tab", NextTab, None),
+        KeyBinding::new("ctrl-shift-tab", PrevTab, None),
+        KeyBinding::new("ctrl-m", TogglePreview, None),
+        KeyBinding::new("ctrl-p", ToggleNotesPalette, None),
+        KeyBinding::new("ctrl-k", ToggleCommandPalette, None),
+        KeyBinding::new("ctrl-r", ToggleRecentPalette, None),
+        KeyBinding::new("ctrl-shift-d", ToggleBinPalette, None),
+        KeyBinding::new("f2", ToggleRenameModal, None),
+        KeyBinding::new("ctrl-=", ZoomIn, None),
+        KeyBinding::new("ctrl-+", ZoomIn, None),
+        KeyBinding::new("ctrl--", ZoomOut, None),
+        KeyBinding::new("ctrl-0", ZoomReset, None),
+        KeyBinding::new("ctrl-shift-backspace", DeleteNoteToBin, None),
+        KeyBinding::new("escape", Dismiss, None),
+        KeyBinding::new("ctrl-q", Quit, None),
+    ];
+
+    for (action_name, chord) in &overrides.bindings {
+        let chord = chord.trim();
+        if chord.is_empty() {
+            continue;
+        }
+        let chord: &'static str = Box::leak(chord.to_string().into_boxed_str());
+        let b = match action_name.as_str() {
+            "new_note" => KeyBinding::new(chord, NewNote, None),
+            "open_file" => KeyBinding::new(chord, OpenFile, None),
+            "save" => KeyBinding::new(chord, SaveFile, None),
+            "save_as" => KeyBinding::new(chord, SaveFileAs, None),
+            "close_tab" => KeyBinding::new(chord, CloseTab, None),
+            "toggle_preview" => KeyBinding::new(chord, TogglePreview, None),
+            "notes_palette" => KeyBinding::new(chord, ToggleNotesPalette, None),
+            "command_palette" => KeyBinding::new(chord, ToggleCommandPalette, None),
+            "recent_palette" => KeyBinding::new(chord, ToggleRecentPalette, None),
+            "bin_palette" => KeyBinding::new(chord, ToggleBinPalette, None),
+            "cycle_theme" => KeyBinding::new(chord, CycleTheme, None),
+            "quit" => KeyBinding::new(chord, Quit, None),
+            _ => continue,
+        };
+        bindings.push(b);
+    }
+
+    cx.bind_keys(bindings);
+}
+
+fn extract_hwnd(window: &Window) -> Option<isize> {
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        RawWindowHandle::Win32(w) => Some(w.hwnd.get()),
+        _ => None,
+    }
+}
+
+fn main() {
+    let cwd = std::env::current_dir().ok();
+    let startup_file = zpad_platform::resolve_cli_file_arg(std::env::args_os(), cwd.as_deref());
+
+    let (shell_tx, shell_rx) = mpsc::channel::<ShellEvent>();
+    if !ensure_single_instance(startup_file.as_ref(), shell_tx.clone()) {
+        return;
+    }
+
+    let app_store = zpad_storage::AppStore::default_location().ok();
+    let initial_settings = app_store
+        .as_ref()
+        .map(|s| s.load_settings())
+        .unwrap_or_default();
+    let keymap_overrides = app_store
+        .as_ref()
+        .map(|s| s.load_keymap())
+        .unwrap_or_default();
+
+    #[cfg(target_os = "windows")]
+    if let Some(store) = &app_store {
+        zpad_platform::windows_shell::ensure_release_autostart(
+            &store.base_dir().join(".autostart-initialized"),
+        );
+    }
+
+    let saved_bounds = initial_settings.window_bounds;
+    let initial_theme = initial_settings.theme;
+    let initial_ui_font = initial_settings.ui_font_family.clone();
+    let initial_mono_font = initial_settings.mono_font_family.clone();
+    let initial_font_size = initial_settings.font_size;
+
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .with_quit_mode(QuitMode::Explicit)
+        .run(move |cx: &mut App| {
+            gpui_kit::init(cx);
+            load_embedded_fonts(cx);
+            apply_kit_theme(
+                initial_theme,
+                &initial_ui_font,
+                &initial_mono_font,
+                initial_font_size,
+                None,
+                cx,
+            );
+            bind_keys_with_overrides(cx, &keymap_overrides);
+
+            let icon_bytes = AppAssets::get("app-icon.png").map(|f| f.data);
+            #[cfg(target_os = "windows")]
+            let tray_guard = zpad_platform::windows_shell::start_system_tray(
+                shell_tx.clone(),
+                icon_bytes.as_deref(),
+            )
+            .ok();
+
+            let bounds = match saved_bounds {
+                Some(wb)
+                    if zpad_platform::windows_shell::is_rect_on_screen(wb.x, wb.y, wb.w, wb.h) =>
+                {
+                    Bounds {
+                        origin: point(px(wb.x), px(wb.y)),
+                        size: size(px(wb.w), px(wb.h)),
+                    }
+                }
+                _ => Bounds::centered(None, size(px(1080.0), px(720.0)), cx),
+            };
+
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(520.0), px(360.0))),
+                ..TitleBar::window_options()
+            };
+
+            let startup_file = startup_file.clone();
+            let window_task = gpui_kit::open_window(options, cx, move |window, cx| {
+                apply_kit_theme(
+                    initial_theme,
+                    &initial_ui_font,
+                    &initial_mono_font,
+                    initial_font_size,
+                    Some(window),
+                    cx,
+                );
+                let hwnd = extract_hwnd(window);
+                #[cfg(target_os = "windows")]
+                if let Some(h) = hwnd {
+                    zpad_platform::windows_shell::apply_window_theme(
+                        h,
+                        Theme::global(cx).is_dark(),
+                    );
+                }
+
+                let view = cx.new(|cx| Workspace::new(startup_file, hwnd, window, cx));
+
+                // Keep System theme synced when OS switches dark/light mode live
+                let weak_for_appearance = view.downgrade();
+                window
+                    .observe_window_appearance(move |window, cx| {
+                        let _ = weak_for_appearance.update(cx, |ws, cx| {
+                            if ws.settings.theme == ThemeMode::System {
+                                apply_kit_theme(
+                                    ThemeMode::System,
+                                    &ws.settings.ui_font_family,
+                                    &ws.settings.mono_font_family,
+                                    ws.settings.font_size,
+                                    Some(window),
+                                    cx,
+                                );
+                                #[cfg(target_os = "windows")]
+                                if let Some(h) = ws.hwnd {
+                                    zpad_platform::windows_shell::apply_window_theme(
+                                        h,
+                                        Theme::global(cx).is_dark(),
+                                    );
+                                }
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+
+                // Always flush dirty files & persist validated bounds on OS close / Alt+F4
+                let weak_view = view.downgrade();
+                window.on_window_should_close(cx, move |window, cx| {
+                    let _ = weak_view.update(cx, |ws, cx| {
+                        ws.save_window_bounds(window);
+                        ws.flush_all_before_quit(cx);
+                    });
+                    cx.quit();
+                    true
+                });
+
+                view
+            });
+
+            cx.spawn(async move |cx| {
+                #[cfg(target_os = "windows")]
+                let _keep_tray = tray_guard;
+
+                let Ok((win_handle, view)) = window_task.await else {
+                    return;
+                };
+
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(120))
+                        .await;
+
+                    // Drain IPC / tray events
+                    while let Ok(ev) = shell_rx.try_recv() {
+                        match ev {
+                            ShellEvent::ShowPanel => {
+                                cx.update(|cx| {
+                                    let _ = win_handle.update(cx, |_, window, cx| {
+                                        view.update(cx, |ws, cx| {
+                                            #[cfg(target_os = "windows")]
+                                            if let Some(hwnd) = ws.hwnd {
+                                                zpad_platform::windows_shell::bring_to_front(hwnd);
+                                            }
+                                            ws.reconcile_active_tab(window, cx);
+                                            ws.focus_active_editor(window, cx);
+                                        });
+                                        window.activate_window();
+                                    });
+                                });
+                            }
+                            ShellEvent::OpenFile(path) => {
+                                cx.update(|cx| {
+                                    let _ = win_handle.update(cx, |_, window, cx| {
+                                        view.update(cx, |ws, cx| {
+                                            #[cfg(target_os = "windows")]
+                                            if let Some(hwnd) = ws.hwnd {
+                                                zpad_platform::windows_shell::bring_to_front(hwnd);
+                                            }
+                                            ws.open_file_path(path, window, cx);
+                                        });
+                                        window.activate_window();
+                                    });
+                                });
+                            }
+                            ShellEvent::QuitRequested => {
+                                cx.update(|cx| {
+                                    let _ = win_handle.update(cx, |_, window, cx| {
+                                        view.update(cx, |ws, cx| {
+                                            ws.save_window_bounds(window);
+                                            ws.flush_all_before_quit(cx);
+                                        });
+                                    });
+                                    cx.quit();
+                                });
+                                return;
+                            }
+                        }
+                    }
+
+                    // Expire flash messages & flush debounced persistence
+                    cx.update(|cx| {
+                        view.update(cx, |ws, cx| {
+                            let mut notify = ws.expire_flash();
+                            if ws.maybe_flush_debounced(cx) {
+                                notify = true;
+                            }
+                            if notify {
+                                cx.notify();
+                            }
+                        });
+                    });
+                }
+            })
+            .detach();
+        });
+}
