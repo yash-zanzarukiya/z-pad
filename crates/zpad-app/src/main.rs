@@ -19,7 +19,7 @@ use rust_embed::RustEmbed;
 use std::borrow::Cow;
 use std::sync::mpsc;
 use std::time::Duration;
-use workspace::Workspace;
+use workspace::{UpdateEvent, Workspace};
 use zpad_core::{KeymapConfig, Settings, ThemeMode};
 use zpad_platform::windows_shell::{ShellEvent, ensure_single_instance};
 
@@ -181,6 +181,7 @@ fn main() {
     let startup_file = zpad_platform::resolve_cli_file_arg(std::env::args_os(), cwd.as_deref());
 
     let (shell_tx, shell_rx) = mpsc::channel::<ShellEvent>();
+    let (update_tx, update_rx) = mpsc::channel::<UpdateEvent>();
     if !ensure_single_instance(startup_file.as_ref(), shell_tx.clone()) {
         return;
     }
@@ -235,6 +236,7 @@ fn main() {
 
             let startup_file = startup_file.clone();
             let window_theme_settings = theme_settings.clone();
+            let ws_update_tx = update_tx.clone();
             let window_task = gpui_kit::open_window(options, cx, move |window, cx| {
                 apply_kit_theme(&window_theme_settings, Some(window), cx);
                 let hwnd = extract_hwnd(window);
@@ -246,7 +248,7 @@ fn main() {
                     );
                 }
 
-                let view = cx.new(|cx| Workspace::new(startup_file, hwnd, window, cx));
+                let view = cx.new(|cx| Workspace::new(startup_file, hwnd, ws_update_tx, window, cx));
 
                 // Keep System theme synced when OS switches dark/light mode live
                 let weak_for_appearance = view.downgrade();
@@ -291,10 +293,31 @@ fn main() {
                     return;
                 };
 
+                // One non-blocking silent update check shortly after launch in release builds.
+                if !cfg!(debug_assertions) {
+                    let startup_update_tx = update_tx.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_secs(4));
+                        let result =
+                            zpad_platform::updater::check_for_update(env!("CARGO_PKG_VERSION"));
+                        let _ = startup_update_tx.send(UpdateEvent::CheckResult {
+                            manual: false,
+                            result,
+                        });
+                    });
+                }
+
                 loop {
                     cx.background_executor()
                         .timer(Duration::from_millis(120))
                         .await;
+
+                    // Drain background update check / download events
+                    while let Ok(ev) = update_rx.try_recv() {
+                        cx.update(|cx| {
+                            view.update(cx, |ws, cx| ws.on_update_event(ev, cx));
+                        });
+                    }
 
                     // Drain IPC / tray events
                     while let Ok(ev) = shell_rx.try_recv() {

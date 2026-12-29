@@ -102,8 +102,15 @@ Root: HKCU; Subkey: "Software\Classes\*\shell\ZPadOpenWith\command"; ValueType: 
 
 [Run]
 Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(AppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#AppExeName}"; Flags: nowait postinstall; Check: IsSilentRelaunch
 
 [Code]
+// Relaunch only when invoked by Z Pad's own in-app updater (/RELAUNCH=1).
+function IsSilentRelaunch: Boolean;
+begin
+  Result := ExpandConstant('{param:RELAUNCH|0}') = '1';
+end;
+
 // Always remove any legacy HKCU Run\ZPad startup entry on uninstall, even if
 // the user upgraded from an older build that registered it outside Inno Setup.
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

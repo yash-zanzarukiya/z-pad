@@ -346,6 +346,7 @@ impl Render for Workspace {
         let toolbar = self.render_toolbar(win_w, s, tokens, cx);
         let find_bar = self.render_find_bar(s, tokens, cx);
         let banner = self.render_banners(s, tokens, cx);
+        let update_banner = self.render_update_banner(s, tokens, cx);
         let main_area = self.render_main_area(win_w, tokens, cx);
         let status_bar = self.render_status_bar(win_w, s, tokens, cx);
         let overlay = self
@@ -356,6 +357,7 @@ impl Render for Workspace {
             .child(tab_bar)
             .when_some(toolbar, |el, tb| el.child(tb))
             .when_some(find_bar, |el, fb| el.child(fb))
+            .when_some(update_banner, |el, b| el.child(b))
             .when_some(banner, |el, b| el.child(b))
             .child(
                 div()
@@ -2416,6 +2418,123 @@ impl Workspace {
                             .child(div().flex_1()),
                     )
                 })
+                .into_any_element(),
+        )
+    }
+
+    fn render_update_banner(
+        &self,
+        s: f32,
+        tokens: ZedTokens,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui_kit::AnyElement> {
+        if self.update_dismissed {
+            return None;
+        }
+        let (message, show_notes, show_download, show_install, is_busy) = match &self.update_state {
+            crate::workspace::UpdateState::Available(info) => (
+                format!("Z Pad v{} is available.", info.version),
+                !info.html_url.is_empty(),
+                true,
+                false,
+                false,
+            ),
+            crate::workspace::UpdateState::Downloading(info) => (
+                format!("Downloading and verifying Z Pad v{}…", info.version),
+                false,
+                false,
+                false,
+                true,
+            ),
+            crate::workspace::UpdateState::ReadyToInstall { info, .. } => (
+                format!("Z Pad v{} is verified and ready to install.", info.version),
+                false,
+                false,
+                true,
+                false,
+            ),
+            _ => return None,
+        };
+
+        Some(
+            div()
+                .id("update-banner")
+                .px(px(14.0 * s))
+                .py(px(7.0 * s))
+                .bg(tokens.accent_wash)
+                .border_b_1()
+                .border_color(tokens.border)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .min_w(px(0.0))
+                        .child(zed_icon(icons::INFO, 13.5, tokens.text_accent))
+                        .child(
+                            div()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_size(px(12.0))
+                                .text_color(tokens.text)
+                                .child(message),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .when(show_notes, |el| {
+                            el.child(
+                                Button::new("upd-notes")
+                                    .outline()
+                                    .xsmall()
+                                    .label("Release Notes")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_update_release_notes(cx);
+                                    })),
+                            )
+                        })
+                        .when(!is_busy, |el| {
+                            el.child(
+                                Button::new("upd-later")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Later")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.dismiss_update_banner(cx);
+                                    })),
+                            )
+                        })
+                        .when(show_download, |el| {
+                            el.child(
+                                Button::new("upd-download")
+                                    .primary()
+                                    .xsmall()
+                                    .label("Download Update")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.download_update(cx);
+                                    })),
+                            )
+                        })
+                        .when(show_install, |el| {
+                            el.child(
+                                Button::new("upd-install")
+                                    .primary()
+                                    .xsmall()
+                                    .label("Install & Restart")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.install_update_and_restart(window, cx);
+                                    })),
+                            )
+                        }),
+                )
                 .into_any_element(),
         )
     }

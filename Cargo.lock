@@ -6386,6 +6386,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "encoding_rs",
+ "futures-channel",
  "futures-core",
  "futures-util",
  "h2",
@@ -9687,6 +9688,7 @@ name = "zpad-core"
 version = "0.2.0"
 dependencies = [
  "serde",
+ "serde_json",
  "uuid",
 ]
 
@@ -9695,11 +9697,15 @@ name = "zpad-platform"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "hex",
  "image",
  "open",
+ "reqwest",
+ "sha2",
  "tray-icon",
  "windows 0.61.3",
  "windows-sys 0.61.2",
+ "zpad-core",
 ]
 
 [[package]]

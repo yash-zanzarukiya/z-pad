@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use zpad_core::{
     BinEntry, FileEncoding, FileEol, Freshness, LanguageId, Settings, Tab, TabId, TabMeta,
-    TabsIndex, ViewMode, fuzzy_match,
+    TabsIndex, UpdateInfo, ViewMode, fuzzy_match,
 };
 use zpad_storage::{
     AppStore, LoadedTabsIndex, SettingsStore, file_mtime_ms, now_ms, read_file_encoded,
@@ -253,6 +253,27 @@ pub struct QuitConfirmState {
     pub issues: Vec<QuitIssue>,
 }
 
+#[derive(Debug, Clone)]
+pub enum UpdateEvent {
+    CheckResult {
+        manual: bool,
+        result: Result<Option<UpdateInfo>, String>,
+    },
+    DownloadResult {
+        info: UpdateInfo,
+        result: Result<PathBuf, String>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum UpdateState {
+    Idle,
+    Checking,
+    Available(UpdateInfo),
+    Downloading(UpdateInfo),
+    ReadyToInstall { info: UpdateInfo, path: PathBuf },
+}
+
 #[derive(Clone)]
 pub struct PaletteItem {
     pub id: String,
@@ -314,6 +335,9 @@ pub struct Workspace {
 
     pub palette: Option<PaletteKind>,
     pub quit_confirm: Option<QuitConfirmState>,
+    pub update_tx: std::sync::mpsc::Sender<UpdateEvent>,
+    pub update_state: UpdateState,
+    pub update_dismissed: bool,
     pub palette_input: Entity<InputState>,
     pub palette_selected: usize,
     pub palette_scroll: ScrollHandle,
@@ -402,6 +426,7 @@ impl Workspace {
     pub fn new(
         startup_file: Option<PathBuf>,
         hwnd: Option<isize>,
+        update_tx: std::sync::mpsc::Sender<UpdateEvent>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -512,6 +537,9 @@ impl Workspace {
             bin_entries,
             palette: None,
             quit_confirm: None,
+            update_tx,
+            update_state: UpdateState::Idle,
+            update_dismissed: false,
             palette_input,
             palette_selected: 0,
             palette_scroll: ScrollHandle::new(),
@@ -1288,6 +1316,118 @@ impl Workspace {
         self.persist_index();
         self.quit_confirm = None;
         cx.quit();
+    }
+
+    pub fn check_for_updates(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if matches!(self.update_state, UpdateState::Checking | UpdateState::Downloading(_)) {
+            if manual {
+                self.flash("Update check already in progress…");
+                cx.notify();
+            }
+            return;
+        }
+        self.update_state = UpdateState::Checking;
+        if manual {
+            self.flash("Checking GitHub Releases for updates…");
+        }
+        let tx = self.update_tx.clone();
+        std::thread::spawn(move || {
+            let result = zpad_platform::updater::check_for_update(env!("CARGO_PKG_VERSION"));
+            let _ = tx.send(UpdateEvent::CheckResult { manual, result });
+        });
+        cx.notify();
+    }
+
+    pub fn on_update_event(&mut self, event: UpdateEvent, cx: &mut Context<Self>) {
+        match event {
+            UpdateEvent::CheckResult { manual, result } => match result {
+                Ok(Some(info)) => {
+                    self.update_dismissed = false;
+                    self.flash(format!("Z Pad v{} is available", info.version));
+                    self.update_state = UpdateState::Available(info);
+                }
+                Ok(None) => {
+                    self.update_state = UpdateState::Idle;
+                    if manual {
+                        self.flash(format!("Z Pad is up to date (v{})", env!("CARGO_PKG_VERSION")));
+                    }
+                }
+                Err(e) => {
+                    self.update_state = UpdateState::Idle;
+                    if manual {
+                        self.flash(format!("Update check failed: {e}"));
+                    }
+                }
+            },
+            UpdateEvent::DownloadResult { info, result } => match result {
+                Ok(path) => {
+                    self.update_dismissed = false;
+                    self.flash(format!("Z Pad v{} verified and ready to install", info.version));
+                    self.update_state = UpdateState::ReadyToInstall { info, path };
+                }
+                Err(e) => {
+                    self.update_state = UpdateState::Available(info);
+                    self.flash(format!("Update download failed: {e}"));
+                }
+            },
+        }
+        cx.notify();
+    }
+
+    pub fn download_update(&mut self, cx: &mut Context<Self>) {
+        let info = match &self.update_state {
+            UpdateState::Available(info) => info.clone(),
+            _ => return,
+        };
+        self.update_state = UpdateState::Downloading(info.clone());
+        self.flash(format!("Downloading and verifying v{}…", info.version));
+        let tx = self.update_tx.clone();
+        std::thread::spawn(move || {
+            let result = zpad_platform::updater::download_and_verify_installer(
+                &info,
+                env!("CARGO_PKG_VERSION"),
+            );
+            let _ = tx.send(UpdateEvent::DownloadResult { info, result });
+        });
+        cx.notify();
+    }
+
+    pub fn dismiss_update_banner(&mut self, cx: &mut Context<Self>) {
+        self.update_dismissed = true;
+        cx.notify();
+    }
+
+    pub fn open_update_release_notes(&mut self, cx: &mut Context<Self>) {
+        let url = match &self.update_state {
+            UpdateState::Available(i)
+            | UpdateState::Downloading(i)
+            | UpdateState::ReadyToInstall { info: i, .. } => i.html_url.clone(),
+            _ => return,
+        };
+        if !url.is_empty()
+            && let Err(e) = zpad_platform::open_external(&url)
+        {
+            self.flash(format!("Could not open release notes: {e}"));
+            cx.notify();
+        }
+    }
+
+    pub fn install_update_and_restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let path = match &self.update_state {
+            UpdateState::ReadyToInstall { path, .. } => path.clone(),
+            _ => return,
+        };
+        // Never bypass conflict/failed-flush safety before running the silent installer.
+        if !self.request_quit(window, cx) {
+            return;
+        }
+        match zpad_platform::updater::launch_silent_installer(&path) {
+            Ok(()) => cx.quit(),
+            Err(e) => {
+                self.flash(format!("Could not launch updater: {e}"));
+                cx.notify();
+            }
+        }
     }
 
     pub fn select_tab(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
@@ -2210,6 +2350,7 @@ impl Workspace {
                     ("ui_zoom_in", "view: increase ui size", "zoom in title bar tab bar status bar chrome", PaletteIcon::ZoomIn, Some("ctrl-shift-=")),
                     ("ui_zoom_out", "view: decrease ui size", "zoom out title bar tab bar status bar chrome", PaletteIcon::ZoomOut, Some("ctrl-shift--")),
                     ("ui_zoom_reset", "view: reset ui size", "restore default ui chrome size", PaletteIcon::ZoomReset, Some("ctrl-shift-0")),
+                    ("check_updates", "app: check for updates", "check github releases for a newer version", PaletteIcon::Reload, None),
                     ("quit", "app: quit", "flush dirty files and exit", PaletteIcon::Quit, Some("ctrl-q")),
                 ];
                 cmds.iter()
@@ -2531,6 +2672,7 @@ impl Workspace {
                     "ui_zoom_in" => self.adjust_ui_zoom(1.0, false, cx),
                     "ui_zoom_out" => self.adjust_ui_zoom(-1.0, false, cx),
                     "ui_zoom_reset" => self.adjust_ui_zoom(0.0, true, cx),
+                    "check_updates" => self.check_for_updates(true, cx),
                     "quit" => {
                         if self.request_quit(window, cx) {
                             cx.quit();
