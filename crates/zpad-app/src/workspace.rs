@@ -17,6 +17,25 @@ use zpad_storage::{
     write_file_encoded,
 };
 
+pub fn compact_display_path(path: &std::path::Path) -> String {
+    let comps: Vec<String> = path
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    if comps.len() <= 3 {
+        return comps.join("/");
+    }
+    let tail = &comps[comps.len() - 3..];
+    tail.join("/")
+}
+
+pub fn compact_parent_dir(path: &std::path::Path) -> String {
+    let Some(parent) = path.parent() else {
+        return String::new();
+    };
+    compact_display_path(parent)
+}
+
 pub fn language_to_kit_name(lang: LanguageId) -> &'static str {
     match lang {
         LanguageId::PlainText => "plaintext",
@@ -99,7 +118,38 @@ pub enum PaletteKind {
     Languages,
     Encodings,
     Eols,
+    Themes,
     RenameMeta,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaletteIcon {
+    Note,
+    File,
+    Plus,
+    FolderOpen,
+    Save,
+    SaveAs,
+    Preview,
+    Search,
+    Pin,
+    Rename,
+    Close,
+    Trash,
+    Theme,
+    Wrap,
+    Lines,
+    Whitespace,
+    Language,
+    Encoding,
+    Eol,
+    Recent,
+    Reload,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    Quit,
+    Check,
 }
 
 #[derive(Clone)]
@@ -107,41 +157,45 @@ pub struct PaletteItem {
     pub id: String,
     pub label: String,
     pub subtitle: String,
+    pub icon: PaletteIcon,
+    pub language: Option<LanguageId>,
     pub shortcut: Option<&'static str>,
     pub badge: Option<String>,
+    pub active: bool,
     pub score: i32,
 }
 
-const WELCOME_NOTE: &str = r#"# Welcome to Z Pad
+const WELCOME_NOTE: &str = r#"# Z Pad
 
-Native Rust + GPUI Kit editor — Zed-class scrolling, IME, multi-cursor, selection, search, and Tree-sitter highlighting.
+A fast, local-first Markdown note-taker and single-file editor built with Rust and GPUI.
 
-## Shortcuts
+## Keyboard Shortcuts
+
 | Action | Shortcut |
 | :--- | :--- |
 | New note | `Ctrl+N` |
 | Open file | `Ctrl+O` |
 | Save / Save As | `Ctrl+S` / `F12` |
-| Toggle Markdown Preview | `Ctrl+M` |
-| Find / Replace (native) | `Ctrl+F` / `Ctrl+H` |
-| Notes Browser | `Ctrl+P` |
-| Command Palette | `Ctrl+K` |
-| Recent Files | `Ctrl+R` |
-| Trash Bin (3-day recovery) | `Ctrl+Shift+D` |
-| Rename & Tags | `F2` |
-| Close Tab | `Ctrl+W` |
-| Multi-cursor Next | `Ctrl+D` |
-| Toggle Comment | `Ctrl+/` |
+| Toggle preview | `Ctrl+M` |
+| Command palette | `Ctrl+K` |
+| Notes browser | `Ctrl+P` |
+| Recent files | `Ctrl+R` |
+| Find / Replace | `Ctrl+F` / `Ctrl+H` |
+| Rename and tags | `F2` |
+| Trash bin | `Ctrl+Shift+D` |
+| Multi-cursor next | `Ctrl+D` |
+| Close tab | `Ctrl+W` |
 
-## Try it
-- [x] Crisp native text selection, drag auto-scroll & IME
-- [x] Working scrollbars, soft wrap & window resize
-- [ ] Press `Ctrl+M` to toggle **Markdown Preview**
-- [ ] Press `Ctrl+F` for regex/case/whole-word search
+## Quick Checks
+
+- [x] Atomic disk writes with mtime conflict detection
+- [x] Encoding and line-ending preservation across saves
+- [ ] Press `Ctrl+M` to inspect the rendered preview
+- [ ] Press `Ctrl+K` to open the command palette
 
 ```rust
 fn main() {
-    println!("Z Pad 0.2 — powered by GPUI Kit 1.2");
+    println!("Z Pad 0.2");
 }
 ```
 "#;
@@ -163,6 +217,14 @@ pub struct Workspace {
     pub rename_title_input: Entity<InputState>,
     pub rename_tags_input: Entity<InputState>,
     pub rename_focus_tags: bool,
+    pub find_open: bool,
+    pub find_replace_open: bool,
+    pub find_case_sensitive: bool,
+    pub find_whole_word: bool,
+    pub find_regex: bool,
+    pub find_focus_replace: bool,
+    pub find_input: Entity<InputState>,
+    pub replace_input: Entity<InputState>,
     _input_subs: Vec<Subscription>,
 
     pub focus_handle: FocusHandle,
@@ -189,6 +251,7 @@ fn create_editor_state(
     let editor = cx.new(|cx| {
         EditorState::new(window, cx)
             .language(lang_name)
+            .searchable(false)
             .line_number(line_number)
             .soft_wrap(soft_wrap)
             .show_whitespaces(show_ws)
@@ -224,7 +287,8 @@ impl Workspace {
                 .expect("fallback store failed")
         });
         let settings_store = SettingsStore::load(store.clone());
-        let settings = settings_store.get();
+        let mut settings = settings_store.get();
+        settings.ui_font_family = crate::normalize_ui_font(&settings.ui_font_family);
 
         let _ = store.clean_expired_bin(now_ms());
         let bin_entries = store.load_bin_entries();
@@ -234,6 +298,9 @@ impl Workspace {
             cx.new(|cx| InputState::new(window, cx).placeholder("Auto title from first line"));
         let rename_tags_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("work, todo"));
+        let find_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search..."));
+        let replace_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Replace with..."));
 
         let pal_sub = cx.subscribe_in(
             &palette_input,
@@ -268,6 +335,33 @@ impl Workspace {
                 }
             },
         );
+        let find_sub = cx.subscribe_in(
+            &find_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => {
+                    this.sync_active_find_query(cx);
+                    cx.notify();
+                }
+                InputEvent::PressEnter { shift, .. } => {
+                    if *shift {
+                        this.find_prev(cx);
+                    } else {
+                        this.find_next(cx);
+                    }
+                }
+                _ => {}
+            },
+        );
+        let replace_sub = cx.subscribe_in(
+            &replace_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.replace_current_match(window, cx);
+                }
+            },
+        );
 
         let mut status_flash = None;
         let loaded_index = match store.load_tabs_index() {
@@ -299,7 +393,15 @@ impl Workspace {
             rename_title_input,
             rename_tags_input,
             rename_focus_tags: false,
-            _input_subs: vec![pal_sub, rt_sub, rtag_sub],
+            find_open: false,
+            find_replace_open: false,
+            find_case_sensitive: false,
+            find_whole_word: false,
+            find_regex: false,
+            find_focus_replace: false,
+            find_input,
+            replace_input,
+            _input_subs: vec![pal_sub, rt_sub, rtag_sub, find_sub, replace_sub],
             focus_handle: cx.focus_handle(),
             status_flash,
             status_flash_until_ms: None,
@@ -892,6 +994,9 @@ impl Workspace {
             self.active_tab_id = Some(id);
             self.palette = None;
             self.reconcile_active_tab(window, cx);
+            if self.find_open {
+                self.sync_active_find_query(cx);
+            }
             self.persist_index();
             self.focus_active_editor(window, cx);
             cx.notify();
@@ -1146,22 +1251,197 @@ impl Workspace {
 
     pub fn cycle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let next = self.settings.theme.next();
-        let _ = self.settings_store.update(|s| s.theme = next);
+        self.set_theme_mode(next, window, cx);
+    }
+
+    pub fn set_theme_mode(
+        &mut self,
+        mode: zpad_core::ThemeMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self.settings_store.update(|s| s.theme = mode);
         self.settings = self.settings_store.get();
-        crate::apply_kit_theme(
-            next,
-            &self.settings.ui_font_family,
-            &self.settings.mono_font_family,
-            self.settings.font_size,
-            Some(window),
-            cx,
-        );
+        crate::apply_kit_theme(&self.settings, Some(window), cx);
         #[cfg(target_os = "windows")]
         if let Some(hwnd) = self.hwnd {
             zpad_platform::windows_shell::apply_window_theme(hwnd, Theme::global(cx).is_dark());
         }
-        self.flash(format!("Theme: {}", next.display_label()));
+        self.flash(format!(
+            "Theme: {} ({})",
+            self.settings.theme_preset.display_label(),
+            mode.display_label()
+        ));
         cx.notify();
+    }
+
+    pub fn set_theme_preset_and_mode(
+        &mut self,
+        preset: zpad_core::ThemePreset,
+        mode: zpad_core::ThemeMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self.settings_store.update(|s| {
+            s.theme_preset = preset;
+            s.theme = mode;
+        });
+        self.settings = self.settings_store.get();
+        crate::apply_kit_theme(&self.settings, Some(window), cx);
+        #[cfg(target_os = "windows")]
+        if let Some(hwnd) = self.hwnd {
+            zpad_platform::windows_shell::apply_window_theme(hwnd, Theme::global(cx).is_dark());
+        }
+        self.flash(format!(
+            "Theme: {} {}",
+            preset.display_label(),
+            mode.display_label()
+        ));
+        cx.notify();
+    }
+
+    pub fn open_find_bar(
+        &mut self,
+        with_replace: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut selected = String::new();
+        if let Some(tab) = self.active_tab_mut() {
+            tab.meta.view_mode = ViewMode::Raw;
+            let s = tab.editor.read(cx).selected_text().to_string();
+            if !s.is_empty() && !s.contains('\n') {
+                selected = s;
+            }
+        }
+        self.find_open = true;
+        if with_replace {
+            self.find_replace_open = true;
+        }
+        self.find_focus_replace = false;
+        if !selected.is_empty() {
+            self.find_input
+                .update(cx, |inp, cx| inp.set_value(selected, window, cx));
+        }
+        self.find_input.update(cx, |inp, cx| inp.focus(window, cx));
+        self.sync_active_find_query(cx);
+        cx.notify();
+    }
+
+    pub fn close_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find_open = false;
+        self.find_focus_replace = false;
+        for tab in &self.tabs {
+            tab.editor.update(cx, |s, cx| s.close_search(cx));
+        }
+        self.focus_active_editor(window, cx);
+        cx.notify();
+    }
+
+    pub fn toggle_find_replace_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find_replace_open = !self.find_replace_open;
+        if self.find_replace_open {
+            self.find_focus_replace = true;
+            self.replace_input
+                .update(cx, |inp, cx| inp.focus(window, cx));
+        } else {
+            self.find_focus_replace = false;
+            self.find_input.update(cx, |inp, cx| inp.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_find_field_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.find_replace_open {
+            return;
+        }
+        self.find_focus_replace = !self.find_focus_replace;
+        if self.find_focus_replace {
+            self.replace_input
+                .update(cx, |inp, cx| inp.focus(window, cx));
+        } else {
+            self.find_input.update(cx, |inp, cx| inp.focus(window, cx));
+        }
+    }
+
+    pub fn sync_active_find_query(&mut self, cx: &mut Context<Self>) {
+        let query = self.find_input.read(cx).value().to_string();
+        let case_insensitive = !self.find_case_sensitive;
+        let whole_word = self.find_whole_word;
+        let regex = self.find_regex;
+        if let Some(tab) = self.active_tab() {
+            tab.editor.update(cx, |s, cx| {
+                s.set_search_whole_word(whole_word, cx);
+                s.set_search_regex(regex, cx);
+                s.set_search_query(query, case_insensitive, cx);
+            });
+        }
+    }
+
+    pub fn find_next(&mut self, cx: &mut Context<Self>) {
+        if let Some(tab) = self.active_tab() {
+            tab.editor.update(cx, |s, cx| {
+                let _ = s.next_search_match(cx);
+            });
+        }
+        cx.notify();
+    }
+
+    pub fn find_prev(&mut self, cx: &mut Context<Self>) {
+        if let Some(tab) = self.active_tab() {
+            tab.editor.update(cx, |s, cx| {
+                let _ = s.previous_search_match(cx);
+            });
+        }
+        cx.notify();
+    }
+
+    pub fn replace_current_match(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let repl = self.replace_input.read(cx).value().to_string();
+        if let Some(tab) = self.active_tab() {
+            if tab.meta.decoded_lossy {
+                self.flash("Read-only file — replace blocked");
+                cx.notify();
+                return;
+            }
+            tab.editor.update(cx, |s, cx| {
+                let _ = s.replace_current_search_match(&repl, window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    pub fn replace_all_matches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let repl = self.replace_input.read(cx).value().to_string();
+        if let Some(tab) = self.active_tab() {
+            if tab.meta.decoded_lossy {
+                self.flash("Read-only file — replace blocked");
+                cx.notify();
+                return;
+            }
+            let count = tab.editor.update(cx, |s, cx| {
+                s.replace_all_search_matches(&repl, window, cx)
+            });
+            if count > 0 {
+                self.flash(format!("Replaced {count} match{}", if count == 1 { "" } else { "es" }));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn find_stats(&self, cx: &gpui_kit::App) -> (usize, usize, bool) {
+        let Some(tab) = self.active_tab() else {
+            return (0, 0, false);
+        };
+        let session = tab.editor.read(cx).search_session();
+        let total = session.matcher.len();
+        let invalid = session.matcher.is_invalid();
+        let current = if total == 0 {
+            0
+        } else {
+            session.matcher.current_match_index() + 1
+        };
+        (current, total, invalid)
     }
 
     pub fn apply_editor_setting(&mut self, which: &'static str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1169,20 +1449,44 @@ impl Workspace {
             "wrap" => s.soft_wrap = !s.soft_wrap,
             "numbers" => s.line_numbers = !s.line_numbers,
             "whitespace" => s.show_whitespace = !s.show_whitespace,
+            "title_bar" => s.show_title_bar = !s.show_title_bar,
             _ => {}
         });
         self.settings = self.settings_store.get();
-        let wrap = self.settings.soft_wrap;
-        let nums = self.settings.line_numbers;
-        let ws = self.settings.show_whitespace;
-        for tab in &self.tabs {
-            tab.editor.update(cx, |s, cx| match which {
-                "wrap" => s.set_soft_wrap(wrap, window, cx),
-                "numbers" => s.set_line_number(nums, window, cx),
-                "whitespace" => s.set_show_whitespaces(ws, window, cx),
-                _ => {}
-            });
+        if which != "title_bar" {
+            let wrap = self.settings.soft_wrap;
+            let nums = self.settings.line_numbers;
+            let ws = self.settings.show_whitespace;
+            for tab in &self.tabs {
+                tab.editor.update(cx, |s, cx| match which {
+                    "wrap" => s.set_soft_wrap(wrap, window, cx),
+                    "numbers" => s.set_line_number(nums, window, cx),
+                    "whitespace" => s.set_show_whitespaces(ws, window, cx),
+                    _ => {}
+                });
+            }
         }
+        cx.notify();
+    }
+
+    pub fn ui_scale(&self) -> f32 {
+        // 19.0 is the internal layout unit behind render.rs chrome metrics; keeping it
+        // preserves the exact 22px UI visual proportions as the new default baseline.
+        (self.settings.ui_font_size / 19.0).clamp(0.5, 1.5)
+    }
+
+    pub fn adjust_ui_zoom(&mut self, delta: f32, reset: bool, cx: &mut Context<Self>) {
+        let _ = self.settings_store.update(|s| {
+            if reset {
+                s.ui_font_size = Settings::default().ui_font_size;
+            } else {
+                s.ui_font_size += delta;
+            }
+            s.clamp_font_size();
+        });
+        self.settings = self.settings_store.get();
+        Theme::global_mut(cx).font_size = px(self.settings.ui_font_size);
+        self.flash(format!("UI size: {:.0}px", self.settings.ui_font_size));
         cx.notify();
     }
 
@@ -1227,11 +1531,23 @@ impl Workspace {
             cx.notify();
             return;
         }
+        let placeholder = match kind {
+            PaletteKind::Notes => "Search notes and open files…",
+            PaletteKind::Commands => "Type a command or search…",
+            PaletteKind::Recent => "Search recent files…",
+            PaletteKind::Bin => "Search deleted notes…",
+            PaletteKind::Languages => "Filter syntax languages…",
+            PaletteKind::Encodings => "Filter file encodings…",
+            PaletteKind::Eols => "Filter line endings…",
+            PaletteKind::Themes => "Select color theme…",
+            PaletteKind::RenameMeta => "Search…",
+        };
         self.palette = Some(kind);
         self.palette_selected = 0;
         self.palette_scroll.scroll_to_item(0);
         self.palette_input
             .update(cx, |s, cx| {
+                s.set_placeholder(placeholder, window, cx);
                 s.set_value("", window, cx);
                 s.focus(window, cx);
             });
@@ -1310,6 +1626,10 @@ impl Workspace {
         let Some(kind) = self.palette else {
             return Vec::new();
         };
+        let active_id = self.active_tab_id;
+        let active_lang = self.active_tab().map(|t| t.meta.effective_language());
+        let active_enc = self.active_tab().and_then(|t| t.meta.file_encoding);
+        let active_eol = self.active_tab().and_then(|t| t.meta.file_eol);
         let q = self.palette_input.read(cx).value();
         let q = q.as_ref();
         let mut items: Vec<PaletteItem> = match kind {
@@ -1318,18 +1638,16 @@ impl Workspace {
                 .iter()
                 .filter_map(|t| {
                     let title = t.display_title(cx);
+                    let is_file = t.meta.is_file_backed();
+                    let lang = t.meta.effective_language();
                     let sub = t
                         .meta
                         .file_path
                         .as_ref()
-                        .map(|p| p.display().to_string())
+                        .map(|p| compact_parent_dir(p))
                         .unwrap_or_else(|| {
                             if t.meta.tags.is_empty() {
-                                if t.meta.open {
-                                    "Open note".to_string()
-                                } else {
-                                    "Draft note".to_string()
-                                }
+                                String::new()
                             } else {
                                 t.meta
                                     .tags
@@ -1340,56 +1658,75 @@ impl Workspace {
                             }
                         });
                     let m = fuzzy_match(q, &format!("{title} {sub}"))?;
+                    let is_cur = Some(t.meta.id) == active_id;
                     Some(PaletteItem {
                         id: t.meta.id.to_string(),
                         label: title,
                         subtitle: sub,
+                        icon: if is_file {
+                            PaletteIcon::File
+                        } else {
+                            PaletteIcon::Note
+                        },
+                        language: Some(lang),
                         shortcut: None,
                         badge: t
                             .meta
                             .pinned
-                            .then(|| "Pinned".into())
-                            .or_else(|| (!t.meta.open).then(|| "Draft".into())),
+                            .then(|| "pinned".into())
+                            .or_else(|| (!t.meta.open).then(|| "draft".into()))
+                            .or_else(|| is_cur.then(|| "open".into())),
+                        active: is_cur,
                         score: m.score + if t.meta.pinned { 5 } else { 0 },
                     })
                 })
                 .collect(),
             PaletteKind::Commands => {
-                let cmds: &[(&str, &str, &str, Option<&'static str>)] = &[
-                    ("new", "New Note", "Create internal markdown note", Some("Ctrl+N")),
-                    ("open", "Open File…", "Open a file from disk", Some("Ctrl+O")),
-                    ("save", "Save", "Write current file to disk", Some("Ctrl+S")),
-                    ("save_as", "Save As…", "Save to a new path", Some("F12")),
-                    ("preview", "Toggle Markdown Preview", "Swap Raw ↔ Rendered Markdown", Some("Ctrl+M")),
-                    ("pin", "Toggle Pin Tab", "Pin or unpin active tab", None),
-                    ("rename", "Rename & Tags", "Edit note title and tags", Some("F2")),
-                    ("close", "Close Tab", "Close active tab", Some("Ctrl+W")),
-                    ("close_others", "Close Other Tabs", "Keep only active tab open", None),
-                    ("delete", "Delete Note to Trash Bin", "3-day recoverable bin", Some("Ctrl+Shift+Backspace")),
-                    ("theme", "Cycle Theme (System / Dark / Light)", "Switch theme mode", None),
-                    ("wrap", "Toggle Soft Wrap", "Wrap long lines", None),
-                    ("numbers", "Toggle Line Numbers", "Show or hide gutter", None),
-                    ("whitespace", "Toggle Whitespace", "Show spaces and tabs", None),
-                    ("lang", "Change Language", "Syntax highlighting mode", None),
-                    ("enc", "Change Encoding", "Re-encode file on next save", None),
-                    ("eol", "Change Line Ending", "LF / CRLF / CR", None),
-                    ("bin", "Open Trash Bin", "Restore deleted notes", Some("Ctrl+Shift+D")),
-                    ("recent", "Open Recent Files", "Jump to recently opened file", Some("Ctrl+R")),
-                    ("reload", "Reload from Disk", "Discard local edits and re-read", None),
-                    ("zoom_in", "Zoom In", "Increase editor font size", Some("Ctrl+=")),
-                    ("zoom_out", "Zoom Out", "Decrease editor font size", Some("Ctrl+-")),
-                    ("zoom_reset", "Reset Zoom", "Restore default font size", Some("Ctrl+0")),
-                    ("quit", "Quit Z Pad", "Flush dirty files and exit", Some("Ctrl+Q")),
+                let cmds: &[(&str, &str, &str, PaletteIcon, Option<&'static str>)] = &[
+                    ("new", "workspace: new note", "create internal markdown note", PaletteIcon::Plus, Some("ctrl-n")),
+                    ("open", "workspace: open file", "open file from disk", PaletteIcon::FolderOpen, Some("ctrl-o")),
+                    ("save", "editor: save", "write current file to disk", PaletteIcon::Save, Some("ctrl-s")),
+                    ("save_as", "editor: save as", "save to a new path", PaletteIcon::SaveAs, Some("f12")),
+                    ("preview", "markdown: toggle preview", "switch between raw and preview", PaletteIcon::Preview, Some("ctrl-m")),
+                    ("find", "editor: find", "search in current file", PaletteIcon::Search, Some("ctrl-f")),
+                    ("replace", "editor: replace", "find and replace in current file", PaletteIcon::Search, Some("ctrl-h")),
+                    ("pin", "pane: toggle pin tab", "pin or unpin active tab", PaletteIcon::Pin, None),
+                    ("rename", "note: rename and tags", "edit note title and tags", PaletteIcon::Rename, Some("f2")),
+                    ("close", "pane: close active item", "close the active tab", PaletteIcon::Close, Some("ctrl-w")),
+                    ("close_others", "pane: close other items", "keep only active tab open", PaletteIcon::Close, None),
+                    ("delete", "note: move to trash bin", "3-day recoverable bin", PaletteIcon::Trash, Some("ctrl-shift-backspace")),
+                    ("themes", "theme selector: toggle", "vercel dark vercel light one dark one light", PaletteIcon::Theme, None),
+                    ("theme", "theme: cycle mode", "system dark light", PaletteIcon::Theme, None),
+                    ("wrap", "editor: toggle soft wrap", "wrap long lines inside viewport", PaletteIcon::Wrap, None),
+                    ("numbers", "editor: toggle line numbers", "show or hide gutter", PaletteIcon::Lines, None),
+                    ("whitespace", "editor: toggle invisibles", "show spaces and tab markers", PaletteIcon::Whitespace, None),
+                    ("title_bar", "view: toggle title bar", "show or hide top title bar", PaletteIcon::Lines, None),
+                    ("lang", "language selector: toggle", "set syntax highlighting grammar", PaletteIcon::Language, None),
+                    ("enc", "file: select encoding", "select file save encoding", PaletteIcon::Encoding, None),
+                    ("eol", "file: select line ending", "lf crlf cr", PaletteIcon::Eol, None),
+                    ("bin", "trash bin: open", "restore deleted notes", PaletteIcon::Trash, Some("ctrl-shift-d")),
+                    ("recent", "recent files: open", "jump to a recently opened file", PaletteIcon::Recent, Some("ctrl-r")),
+                    ("reload", "file: reload from disk", "discard local edits and re-read", PaletteIcon::Reload, None),
+                    ("zoom_in", "editor: increase font size", "zoom in editor", PaletteIcon::ZoomIn, Some("ctrl-=")),
+                    ("zoom_out", "editor: decrease font size", "zoom out editor", PaletteIcon::ZoomOut, Some("ctrl--")),
+                    ("zoom_reset", "editor: reset font size", "restore default font size", PaletteIcon::ZoomReset, Some("ctrl-0")),
+                    ("ui_zoom_in", "view: increase ui size", "zoom in title bar tab bar status bar chrome", PaletteIcon::ZoomIn, Some("ctrl-shift-=")),
+                    ("ui_zoom_out", "view: decrease ui size", "zoom out title bar tab bar status bar chrome", PaletteIcon::ZoomOut, Some("ctrl-shift--")),
+                    ("ui_zoom_reset", "view: reset ui size", "restore default ui chrome size", PaletteIcon::ZoomReset, Some("ctrl-shift-0")),
+                    ("quit", "app: quit", "flush dirty files and exit", PaletteIcon::Quit, Some("ctrl-q")),
                 ];
                 cmds.iter()
-                    .filter_map(|(id, label, sub, sc)| {
+                    .filter_map(|(id, label, sub, icon, sc)| {
                         let m = fuzzy_match(q, &format!("{label} {sub}"))?;
                         Some(PaletteItem {
                             id: (*id).to_string(),
                             label: (*label).to_string(),
-                            subtitle: (*sub).to_string(),
+                            subtitle: String::new(),
+                            icon: *icon,
+                            language: None,
                             shortcut: *sc,
                             badge: None,
+                            active: false,
                             score: m.score,
                         })
                     })
@@ -1405,14 +1742,18 @@ impl Workspace {
                         .and_then(|n| n.to_str())
                         .unwrap_or("file")
                         .to_string();
-                    let sub = p.display().to_string();
-                    let m = fuzzy_match(q, &sub)?;
+                    let full = p.display().to_string();
+                    let sub = compact_parent_dir(p);
+                    let m = fuzzy_match(q, &full)?;
                     Some(PaletteItem {
-                        id: sub.clone(),
+                        id: full,
                         label,
                         subtitle: sub,
+                        icon: PaletteIcon::File,
+                        language: Some(LanguageId::from_path(p)),
                         shortcut: None,
                         badge: None,
+                        active: false,
                         score: m.score,
                     })
                 })
@@ -1426,9 +1767,12 @@ impl Workspace {
                     Some(PaletteItem {
                         id: e.id.to_string(),
                         label: title,
-                        subtitle: "Enter to restore".to_string(),
+                        subtitle: "enter to restore".to_string(),
+                        icon: PaletteIcon::Trash,
+                        language: None,
                         shortcut: None,
-                        badge: Some("Trash".into()),
+                        badge: Some("trash".into()),
+                        active: false,
                         score: m.score,
                     })
                 })
@@ -1438,13 +1782,21 @@ impl Workspace {
                 .filter_map(|lang| {
                     let label = lang.display_name().to_string();
                     let m = fuzzy_match(q, &label)?;
+                    let is_cur = active_lang == Some(*lang);
                     Some(PaletteItem {
                         id: format!("{lang:?}"),
                         label,
-                        subtitle: "Set syntax language".to_string(),
+                        subtitle: String::new(),
+                        icon: if is_cur {
+                            PaletteIcon::Check
+                        } else {
+                            PaletteIcon::Language
+                        },
+                        language: Some(*lang),
                         shortcut: None,
                         badge: None,
-                        score: m.score,
+                        active: is_cur,
+                        score: m.score + if is_cur { 2 } else { 0 },
                     })
                 })
                 .collect(),
@@ -1453,13 +1805,21 @@ impl Workspace {
                 .filter_map(|enc| {
                     let label = enc.display_label().to_string();
                     let m = fuzzy_match(q, &label)?;
+                    let is_cur = active_enc == Some(*enc);
                     Some(PaletteItem {
                         id: enc.as_str().to_string(),
                         label,
-                        subtitle: "Set save encoding".to_string(),
+                        subtitle: String::new(),
+                        icon: if is_cur {
+                            PaletteIcon::Check
+                        } else {
+                            PaletteIcon::Encoding
+                        },
+                        language: None,
                         shortcut: None,
                         badge: None,
-                        score: m.score,
+                        active: is_cur,
+                        score: m.score + if is_cur { 2 } else { 0 },
                     })
                 })
                 .collect(),
@@ -1468,16 +1828,58 @@ impl Workspace {
                 .filter_map(|eol| {
                     let label = eol.display_label().to_string();
                     let m = fuzzy_match(q, &label)?;
+                    let is_cur = active_eol == Some(*eol);
                     Some(PaletteItem {
                         id: eol.as_str().to_string(),
                         label,
-                        subtitle: "Set line ending style".to_string(),
+                        subtitle: String::new(),
+                        icon: if is_cur {
+                            PaletteIcon::Check
+                        } else {
+                            PaletteIcon::Eol
+                        },
+                        language: None,
                         shortcut: None,
                         badge: None,
-                        score: m.score,
+                        active: is_cur,
+                        score: m.score + if is_cur { 2 } else { 0 },
                     })
                 })
                 .collect(),
+            PaletteKind::Themes => {
+                let cur_preset = self.settings.theme_preset;
+                let cur_mode = self.settings.theme;
+                let choices = [
+                    ("vercel:dark", "Vercel Dark", "vercel dark black", zpad_core::ThemePreset::Vercel, zpad_core::ThemeMode::Dark),
+                    ("vercel:light", "Vercel Light", "vercel light white", zpad_core::ThemePreset::Vercel, zpad_core::ThemeMode::Light),
+                    ("vercel:system", "Vercel (System)", "vercel auto system", zpad_core::ThemePreset::Vercel, zpad_core::ThemeMode::System),
+                    ("zed_one:dark", "One Dark", "zed one dark slate", zpad_core::ThemePreset::ZedOne, zpad_core::ThemeMode::Dark),
+                    ("zed_one:light", "One Light", "zed one light", zpad_core::ThemePreset::ZedOne, zpad_core::ThemeMode::Light),
+                    ("zed_one:system", "One (System)", "zed one auto system", zpad_core::ThemePreset::ZedOne, zpad_core::ThemeMode::System),
+                ];
+                choices
+                    .iter()
+                    .filter_map(|(id, label, kw, preset, mode)| {
+                        let m = fuzzy_match(q, &format!("{label} {kw}"))?;
+                        let is_cur = cur_preset == *preset && cur_mode == *mode;
+                        Some(PaletteItem {
+                            id: (*id).to_string(),
+                            label: (*label).to_string(),
+                            subtitle: String::new(),
+                            icon: if is_cur {
+                                PaletteIcon::Check
+                            } else {
+                                PaletteIcon::Theme
+                            },
+                            language: None,
+                            shortcut: None,
+                            badge: is_cur.then(|| "active".into()),
+                            active: is_cur,
+                            score: m.score + if is_cur { 10 } else { 0 },
+                        })
+                    })
+                    .collect()
+            }
             PaletteKind::RenameMeta => Vec::new(),
         };
         items.sort_by_key(|a| std::cmp::Reverse(a.score));
@@ -1573,6 +1975,9 @@ impl Workspace {
                     "save" => self.save_active(window, cx),
                     "save_as" => self.save_active_as(window, cx),
                     "preview" => self.toggle_preview(window, cx),
+                    "find" => self.open_find_bar(false, window, cx),
+                    "replace" => self.open_find_bar(true, window, cx),
+                    "themes" => self.open_palette(PaletteKind::Themes, window, cx),
                     "pin" => {
                         if let Some(id) = self.active_tab_id {
                             self.toggle_pin(id);
@@ -1599,6 +2004,7 @@ impl Workspace {
                     "wrap" => self.apply_editor_setting("wrap", window, cx),
                     "numbers" => self.apply_editor_setting("numbers", window, cx),
                     "whitespace" => self.apply_editor_setting("whitespace", window, cx),
+                    "title_bar" => self.apply_editor_setting("title_bar", window, cx),
                     "lang" => self.open_palette(PaletteKind::Languages, window, cx),
                     "enc" => self.open_palette(PaletteKind::Encodings, window, cx),
                     "eol" => self.open_palette(PaletteKind::Eols, window, cx),
@@ -1608,6 +2014,9 @@ impl Workspace {
                     "zoom_in" => self.adjust_zoom(1.0, false, cx),
                     "zoom_out" => self.adjust_zoom(-1.0, false, cx),
                     "zoom_reset" => self.adjust_zoom(0.0, true, cx),
+                    "ui_zoom_in" => self.adjust_ui_zoom(1.0, false, cx),
+                    "ui_zoom_out" => self.adjust_ui_zoom(-1.0, false, cx),
+                    "ui_zoom_reset" => self.adjust_ui_zoom(0.0, true, cx),
                     "quit" => {
                         self.save_window_bounds(window);
                         self.flush_all_before_quit(cx);
@@ -1616,6 +2025,22 @@ impl Workspace {
                     _ => {}
                 }
                 cx.notify();
+            }
+            PaletteKind::Themes => {
+                let target = match item_id {
+                    "vercel:dark" => Some((zpad_core::ThemePreset::Vercel, zpad_core::ThemeMode::Dark)),
+                    "vercel:light" => Some((zpad_core::ThemePreset::Vercel, zpad_core::ThemeMode::Light)),
+                    "vercel:system" => Some((zpad_core::ThemePreset::Vercel, zpad_core::ThemeMode::System)),
+                    "zed_one:dark" => Some((zpad_core::ThemePreset::ZedOne, zpad_core::ThemeMode::Dark)),
+                    "zed_one:light" => Some((zpad_core::ThemePreset::ZedOne, zpad_core::ThemeMode::Light)),
+                    "zed_one:system" => Some((zpad_core::ThemePreset::ZedOne, zpad_core::ThemeMode::System)),
+                    _ => None,
+                };
+                if let Some((preset, mode)) = target {
+                    self.palette = None;
+                    self.set_theme_preset_and_mode(preset, mode, window, cx);
+                    self.focus_active_editor(window, cx);
+                }
             }
             PaletteKind::RenameMeta => {}
         }

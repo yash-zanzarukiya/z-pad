@@ -48,10 +48,45 @@ impl Default for WindowBounds {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreset {
+    #[default]
+    Vercel,
+    ZedOne,
+}
+
+impl ThemePreset {
+    pub const ALL: [Self; 2] = [Self::Vercel, Self::ZedOne];
+
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::Vercel => "Vercel",
+            Self::ZedOne => "One",
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Vercel => "vercel",
+            Self::ZedOne => "zed_one",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "vercel" => Some(Self::Vercel),
+            "zed_one" => Some(Self::ZedOne),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub theme: ThemeMode,
+    pub theme_preset: ThemePreset,
     pub ui_font_family: String,
     pub mono_font_family: String,
     pub font_size: f32,
@@ -60,6 +95,7 @@ pub struct Settings {
     pub soft_wrap: bool,
     pub show_whitespace: bool,
     pub line_numbers: bool,
+    pub show_title_bar: bool,
     pub window_bounds: Option<WindowBounds>,
     pub recent_files: Vec<PathBuf>,
     pub autostart_initialized: bool,
@@ -69,14 +105,16 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: ThemeMode::System,
-            ui_font_family: "Geist Sans".to_string(),
+            theme_preset: ThemePreset::Vercel,
+            ui_font_family: "Geist".to_string(),
             mono_font_family: "Geist Mono".to_string(),
-            font_size: 13.5,
-            ui_font_size: 13.0,
+            font_size: 18.5,
+            ui_font_size: 22.0,
             tab_size: 4,
             soft_wrap: true,
             show_whitespace: false,
             line_numbers: true,
+            show_title_bar: true,
             window_bounds: None,
             recent_files: Vec::new(),
             autostart_initialized: false,
@@ -95,7 +133,7 @@ impl Settings {
 
     pub fn clamp_font_size(&mut self) {
         self.font_size = self.font_size.clamp(9.0, 32.0);
-        self.ui_font_size = self.ui_font_size.clamp(10.0, 22.0);
+        self.ui_font_size = self.ui_font_size.clamp(10.0, 28.0);
     }
 }
 

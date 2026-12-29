@@ -1,4 +1,5 @@
 mod actions;
+mod icons;
 mod render;
 mod workspace;
 mod zed_theme;
@@ -16,7 +17,7 @@ use std::borrow::Cow;
 use std::sync::mpsc;
 use std::time::Duration;
 use workspace::Workspace;
-use zpad_core::{KeymapConfig, ThemeMode};
+use zpad_core::{KeymapConfig, Settings, ThemeMode};
 use zpad_platform::windows_shell::{ShellEvent, ensure_single_instance};
 
 #[global_allocator]
@@ -29,27 +30,37 @@ struct AppAssets;
 fn load_embedded_fonts(cx: &App) {
     let mut fonts: Vec<Cow<'static, [u8]>> = Vec::new();
     for path in [
-        "fonts/GeistSans-Variable.woff2",
-        "fonts/GeistMono-Variable.woff2",
+        "fonts/Geist-Regular.ttf",
+        "fonts/Geist-Medium.ttf",
+        "fonts/Geist-SemiBold.ttf",
+        "fonts/Geist-Bold.ttf",
+        "fonts/Geist-Italic.ttf",
+        "fonts/Geist-BoldItalic.ttf",
+        "fonts/GeistMono-Variable.ttf",
+        "fonts/GeistMono-Italic-Variable.ttf",
     ] {
         if let Some(file) = AppAssets::get(path) {
             fonts.push(file.data);
         }
     }
-    if !fonts.is_empty() {
-        let _ = cx.text_system().add_fonts(fonts);
+    if !fonts.is_empty()
+        && let Err(e) = cx.text_system().add_fonts(fonts)
+    {
+        eprintln!("z-pad: failed to load embedded fonts: {e}");
     }
 }
 
-pub fn apply_kit_theme(
-    mode: ThemeMode,
-    ui_font: &str,
-    mono_font: &str,
-    mono_font_size: f32,
-    window: Option<&mut Window>,
-    cx: &mut App,
-) {
-    zed_theme::install_and_apply(mode, ui_font, mono_font, mono_font_size, window, cx);
+pub fn normalize_ui_font(name: &str) -> String {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("Geist Sans") {
+        "Geist".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn apply_kit_theme(settings: &Settings, window: Option<&mut Window>, cx: &mut App) {
+    zed_theme::install_and_apply(settings, window, cx);
 }
 
 fn bind_keys_with_overrides(cx: &mut App, overrides: &KeymapConfig) {
@@ -62,15 +73,22 @@ fn bind_keys_with_overrides(cx: &mut App, overrides: &KeymapConfig) {
         KeyBinding::new("ctrl-tab", NextTab, None),
         KeyBinding::new("ctrl-shift-tab", PrevTab, None),
         KeyBinding::new("ctrl-m", TogglePreview, None),
+        KeyBinding::new("ctrl-f", ToggleFindBar, None),
+        KeyBinding::new("ctrl-h", ToggleReplaceBar, None),
         KeyBinding::new("ctrl-p", ToggleNotesPalette, None),
         KeyBinding::new("ctrl-k", ToggleCommandPalette, None),
         KeyBinding::new("ctrl-r", ToggleRecentPalette, None),
         KeyBinding::new("ctrl-shift-d", ToggleBinPalette, None),
         KeyBinding::new("f2", ToggleRenameModal, None),
-        KeyBinding::new("ctrl-=", ZoomIn, None),
         KeyBinding::new("ctrl-+", ZoomIn, None),
+        KeyBinding::new("ctrl-=", ZoomIn, None),
         KeyBinding::new("ctrl--", ZoomOut, None),
         KeyBinding::new("ctrl-0", ZoomReset, None),
+        KeyBinding::new("ctrl-shift-=", UiZoomIn, None),
+        KeyBinding::new("ctrl-shift-+", UiZoomIn, None),
+        KeyBinding::new("ctrl-shift--", UiZoomOut, None),
+        KeyBinding::new("ctrl-shift-_", UiZoomOut, None),
+        KeyBinding::new("ctrl-shift-0", UiZoomReset, None),
         KeyBinding::new("ctrl-shift-backspace", DeleteNoteToBin, None),
         KeyBinding::new("escape", Dismiss, None),
         KeyBinding::new("ctrl-q", Quit, None),
@@ -137,10 +155,7 @@ fn main() {
     }
 
     let saved_bounds = initial_settings.window_bounds;
-    let initial_theme = initial_settings.theme;
-    let initial_ui_font = initial_settings.ui_font_family.clone();
-    let initial_mono_font = initial_settings.mono_font_family.clone();
-    let initial_font_size = initial_settings.font_size;
+    let theme_settings = initial_settings.clone();
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -148,14 +163,7 @@ fn main() {
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
             load_embedded_fonts(cx);
-            apply_kit_theme(
-                initial_theme,
-                &initial_ui_font,
-                &initial_mono_font,
-                initial_font_size,
-                None,
-                cx,
-            );
+            apply_kit_theme(&theme_settings, None, cx);
             bind_keys_with_overrides(cx, &keymap_overrides);
 
             let icon_bytes = AppAssets::get("app-icon.png").map(|f| f.data);
@@ -185,15 +193,9 @@ fn main() {
             };
 
             let startup_file = startup_file.clone();
+            let window_theme_settings = theme_settings.clone();
             let window_task = gpui_kit::open_window(options, cx, move |window, cx| {
-                apply_kit_theme(
-                    initial_theme,
-                    &initial_ui_font,
-                    &initial_mono_font,
-                    initial_font_size,
-                    Some(window),
-                    cx,
-                );
+                apply_kit_theme(&window_theme_settings, Some(window), cx);
                 let hwnd = extract_hwnd(window);
                 #[cfg(target_os = "windows")]
                 if let Some(h) = hwnd {
@@ -211,14 +213,7 @@ fn main() {
                     .observe_window_appearance(move |window, cx| {
                         let _ = weak_for_appearance.update(cx, |ws, cx| {
                             if ws.settings.theme == ThemeMode::System {
-                                apply_kit_theme(
-                                    ThemeMode::System,
-                                    &ws.settings.ui_font_family,
-                                    &ws.settings.mono_font_family,
-                                    ws.settings.font_size,
-                                    Some(window),
-                                    cx,
-                                );
+                                apply_kit_theme(&ws.settings, Some(window), cx);
                                 #[cfg(target_os = "windows")]
                                 if let Some(h) = ws.hwnd {
                                     zpad_platform::windows_shell::apply_window_theme(
