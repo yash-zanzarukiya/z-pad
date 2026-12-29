@@ -1,13 +1,21 @@
+use crate::spell_check::{ZpadSpellChecker, build_spell_decorations};
+use crate::zed_theme::ZedTokens;
 use gpui_kit::{
-    AppContext as _, ClipboardItem, Context, Entity, FocusHandle, PathPromptOptions, ScrollHandle,
-    Subscription, Window,
+    Action, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, PathPromptOptions,
+    ScrollHandle, Subscription, Window,
+    base::input::{AddCursorAbove, AddCursorBelow},
     component::{
         Theme,
-        input::{EditorState, InputEvent, InputState, TabSize},
+        input::{
+            CopyLineDown, CopyLineUp, DeleteLine, EditorState, InputEvent, InputState,
+            MoveLineDown, MoveLineUp, Position, SelectAllOccurrences, SelectNextOccurrence,
+            SpellChecker, TabSize, TextDecorationCollection, ToggleComments,
+        },
     },
     px,
 };
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use zpad_core::{
     BinEntry, FileEncoding, FileEol, Freshness, LanguageId, Settings, Tab, TabId, TabMeta,
     TabsIndex, ViewMode, fuzzy_match,
@@ -111,6 +119,7 @@ pub fn language_to_kit_name(lang: LanguageId) -> &'static str {
 pub struct OpenTab {
     pub meta: TabMeta,
     pub editor: Entity<EditorState>,
+    pub spell_decorations: TextDecorationCollection,
     pub pristine_content: Option<String>,
     pub saved_encoding: Option<FileEncoding>,
     pub saved_eol: Option<FileEol>,
@@ -161,6 +170,33 @@ impl OpenTab {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClosedTabRecord {
+    File(PathBuf),
+    Internal(TabId),
+}
+
+const MAX_CLOSED_TABS: usize = 20;
+
+/// Parses a 1-based `line` or `line:col` (also accepts `line,col`) jump target,
+/// clamping the line number into `1..=line_count`.
+pub fn parse_line_col(raw: &str, line_count: usize) -> Option<(usize, usize)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || line_count == 0 {
+        return None;
+    }
+    let (line_str, col_str) = match trimmed.split_once(':').or_else(|| trimmed.split_once(',')) {
+        Some((l, c)) => (l.trim(), Some(c.trim())),
+        None => (trimmed, None),
+    };
+    let line_1: usize = line_str.parse().ok()?;
+    let col_1: usize = match col_str {
+        Some(c) if !c.is_empty() => c.parse().ok()?,
+        _ => 1,
+    };
+    Some((line_1.clamp(1, line_count), col_1.max(1)))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaletteKind {
     Notes,
@@ -172,6 +208,7 @@ pub enum PaletteKind {
     Eols,
     Themes,
     RenameMeta,
+    GoToLine,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,6 +229,7 @@ pub enum PaletteIcon {
     Wrap,
     Lines,
     Whitespace,
+    SpellCheck,
     Language,
     Encoding,
     Eol,
@@ -202,6 +240,17 @@ pub enum PaletteIcon {
     ZoomReset,
     Quit,
     Check,
+}
+
+#[derive(Clone, Debug)]
+pub struct QuitIssue {
+    pub title: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct QuitConfirmState {
+    pub issues: Vec<QuitIssue>,
 }
 
 #[derive(Clone)]
@@ -260,12 +309,16 @@ pub struct Workspace {
 
     pub tabs: Vec<OpenTab>,
     pub active_tab_id: Option<TabId>,
+    pub closed_tabs: Vec<ClosedTabRecord>,
     pub bin_entries: Vec<BinEntry>,
 
     pub palette: Option<PaletteKind>,
+    pub quit_confirm: Option<QuitConfirmState>,
     pub palette_input: Entity<InputState>,
     pub palette_selected: usize,
     pub palette_scroll: ScrollHandle,
+    pub tab_bar_scroll: ScrollHandle,
+    pub hovered_tab: Option<TabId>,
     pub rename_title_input: Entity<InputState>,
     pub rename_tags_input: Entity<InputState>,
     pub rename_focus_tags: bool,
@@ -280,25 +333,29 @@ pub struct Workspace {
     _input_subs: Vec<Subscription>,
 
     pub focus_handle: FocusHandle,
+    pub spell_checker: ZpadSpellChecker,
     pub status_flash: Option<String>,
     pub status_flash_until_ms: Option<u64>,
     pub pending_persist_at_ms: Option<u64>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_editor_state(
     content: &str,
     lang: LanguageId,
     readonly: bool,
     settings: &Settings,
+    spell_checker: &ZpadSpellChecker,
     tab_id: TabId,
     window: &mut Window,
     cx: &mut Context<Workspace>,
-) -> (Entity<EditorState>, Subscription) {
+) -> (Entity<EditorState>, TextDecorationCollection, Subscription) {
     let lang_name = language_to_kit_name(lang);
     let content_owned = content.to_string();
     let line_number = settings.line_numbers;
     let soft_wrap = settings.soft_wrap;
     let show_ws = settings.show_whitespace;
+    let spell_on = settings.spell_check;
 
     let editor = cx.new(|cx| {
         EditorState::new(window, cx)
@@ -318,13 +375,27 @@ fn create_editor_state(
         editor.update(cx, |s, cx| s.set_readonly(true, cx));
     }
 
+    let checker_opt: Option<Rc<dyn SpellChecker>> =
+        spell_on.then(|| Rc::new(spell_checker.clone()) as Rc<dyn SpellChecker>);
+    let initial_decos = if spell_on {
+        let tokens = ZedTokens::for_preset(settings.theme_preset, Theme::global(cx).is_dark());
+        let ranges = spell_checker.check_ranges(content);
+        build_spell_decorations(ranges, 0, true, tokens)
+    } else {
+        Vec::new()
+    };
+    let spell_decorations = editor.update(cx, |s, cx| {
+        s.set_spell_checker(checker_opt, cx);
+        s.create_decorations_collection(initial_decos, cx)
+    });
+
     let sub = cx.subscribe(&editor, move |this, _, event: &InputEvent, cx| {
         if matches!(event, InputEvent::Change) {
             this.on_editor_changed(tab_id, cx);
         }
     });
 
-    (editor, sub)
+    (editor, spell_decorations, sub)
 }
 
 impl Workspace {
@@ -437,11 +508,15 @@ impl Workspace {
             hwnd,
             tabs: Vec::new(),
             active_tab_id: None,
+            closed_tabs: Vec::new(),
             bin_entries,
             palette: None,
+            quit_confirm: None,
             palette_input,
             palette_selected: 0,
             palette_scroll: ScrollHandle::new(),
+            tab_bar_scroll: ScrollHandle::new(),
+            hovered_tab: None,
             rename_title_input,
             rename_tags_input,
             rename_focus_tags: false,
@@ -455,6 +530,7 @@ impl Workspace {
             replace_input,
             _input_subs: vec![pal_sub, rt_sub, rtag_sub, find_sub, replace_sub],
             focus_handle: cx.focus_handle(),
+            spell_checker: ZpadSpellChecker::new(),
             status_flash,
             status_flash_until_ms: None,
             pending_persist_at_ms: None,
@@ -477,11 +553,12 @@ impl Workspace {
                             m.synced_mtime = opened.mtime;
                             m.is_dirty = false;
                         }
-                        let (editor, sub) = create_editor_state(
+                        let (editor, spell_decorations, sub) = create_editor_state(
                             &opened.text,
                             lang,
                             opened.lossy,
                             &ws.settings,
+                            &ws.spell_checker,
                             m.id,
                             window,
                             cx,
@@ -489,6 +566,7 @@ impl Workspace {
                         ws.tabs.push(OpenTab {
                             meta: m,
                             editor,
+                            spell_decorations,
                             pristine_content: Some(opened.text),
                             saved_encoding: Some(opened.encoding),
                             saved_eol: Some(opened.eol),
@@ -501,11 +579,12 @@ impl Workspace {
                     Err(_) => {
                         let cached = ws.store.load_tab_content(meta.id);
                         let lang = meta.effective_language();
-                        let (editor, sub) = create_editor_state(
+                        let (editor, spell_decorations, sub) = create_editor_state(
                             &cached,
                             lang,
                             meta.decoded_lossy,
                             &ws.settings,
+                            &ws.spell_checker,
                             meta.id,
                             window,
                             cx,
@@ -513,6 +592,7 @@ impl Workspace {
                         ws.tabs.push(OpenTab {
                             meta,
                             editor,
+                            spell_decorations,
                             pristine_content: None,
                             saved_encoding: None,
                             saved_eol: None,
@@ -526,11 +606,12 @@ impl Workspace {
             } else {
                 let content = ws.store.load_tab_content(meta.id);
                 let lang = meta.effective_language();
-                let (editor, sub) = create_editor_state(
+                let (editor, spell_decorations, sub) = create_editor_state(
                     &content,
                     lang,
                     false,
                     &ws.settings,
+                    &ws.spell_checker,
                     meta.id,
                     window,
                     cx,
@@ -538,6 +619,7 @@ impl Workspace {
                 ws.tabs.push(OpenTab {
                     meta,
                     editor,
+                    spell_decorations,
                     pristine_content: None,
                     saved_encoding: None,
                     saved_eol: None,
@@ -558,11 +640,12 @@ impl Workspace {
             let mut meta = TabMeta::new_internal(now_ms());
             meta.title = Some("Welcome".to_string());
             let id = meta.id;
-            let (editor, sub) = create_editor_state(
+            let (editor, spell_decorations, sub) = create_editor_state(
                 WELCOME_NOTE,
                 LanguageId::Markdown,
                 false,
                 &ws.settings,
+                &ws.spell_checker,
                 id,
                 window,
                 cx,
@@ -570,6 +653,7 @@ impl Workspace {
             ws.tabs.push(OpenTab {
                 meta,
                 editor,
+                spell_decorations,
                 pristine_content: None,
                 saved_encoding: None,
                 saved_eol: None,
@@ -585,6 +669,7 @@ impl Workspace {
         if let Some(path) = startup_file {
             ws.open_file_path(path, window, cx);
         } else {
+            ws.scroll_to_active_tab();
             ws.focus_active_editor(window, cx);
         }
 
@@ -668,6 +753,9 @@ impl Workspace {
         } else {
             false
         };
+        if self.settings.spell_check {
+            self.refresh_tab_spell_check(tab_id, cx);
+        }
         // Debounce disk writes to 350ms (zero synchronous fsync on every keystroke!)
         self.pending_persist_at_ms = Some(now + 350);
         if dirty_changed {
@@ -726,11 +814,20 @@ impl Workspace {
     pub fn new_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let meta = TabMeta::new_internal(now_ms());
         let id = meta.id;
-        let (editor, sub) =
-            create_editor_state("", LanguageId::Markdown, false, &self.settings, id, window, cx);
+        let (editor, spell_decorations, sub) = create_editor_state(
+            "",
+            LanguageId::Markdown,
+            false,
+            &self.settings,
+            &self.spell_checker,
+            id,
+            window,
+            cx,
+        );
         self.tabs.push(OpenTab {
             meta,
             editor,
+            spell_decorations,
             pristine_content: None,
             saved_encoding: None,
             saved_eol: None,
@@ -741,6 +838,7 @@ impl Workspace {
         });
         self.active_tab_id = Some(id);
         self.palette = None;
+        self.scroll_to_active_tab();
         self.flush_debounced_now(cx);
         self.focus_active_editor(window, cx);
         cx.notify();
@@ -795,6 +893,7 @@ impl Workspace {
             self.active_tab_id = Some(id);
             self.palette = None;
             self.reconcile_active_tab(window, cx);
+            self.scroll_to_active_tab();
             self.persist_index();
             self.focus_active_editor(window, cx);
             cx.notify();
@@ -815,11 +914,12 @@ impl Workspace {
                 meta.language = Some(lang);
                 let id = meta.id;
                 let lossy = opened.lossy;
-                let (editor, sub) = create_editor_state(
+                let (editor, spell_decorations, sub) = create_editor_state(
                     &opened.text,
                     lang,
                     lossy,
                     &self.settings,
+                    &self.spell_checker,
                     id,
                     window,
                     cx,
@@ -827,6 +927,7 @@ impl Workspace {
                 self.tabs.push(OpenTab {
                     meta,
                     editor,
+                    spell_decorations,
                     pristine_content: Some(opened.text),
                     saved_encoding: Some(opened.encoding),
                     saved_eol: Some(opened.eol),
@@ -837,6 +938,7 @@ impl Workspace {
                 });
                 self.active_tab_id = Some(id);
                 self.palette = None;
+                self.scroll_to_active_tab();
                 let _ = self.settings_store.update(|s| s.push_recent_file(path));
                 self.settings = self.settings_store.get();
                 if lossy {
@@ -1087,11 +1189,22 @@ impl Workspace {
     }
 
     /// ADR-0005: Flush dirty file-backed tabs, skipping conflicted tabs safely.
-    pub fn flush_all_before_quit(&mut self, cx: &gpui_kit::App) {
+    /// Returns any conflicted or failed-flush tabs so callers can confirm before quitting.
+    pub fn flush_all_before_quit(&mut self, cx: &gpui_kit::App) -> Vec<QuitIssue> {
         self.flush_debounced_now(cx);
-        let mut failed: Vec<String> = Vec::new();
+        let mut issues: Vec<QuitIssue> = Vec::new();
         for tab in &mut self.tabs {
-            if !tab.meta.is_file_backed() || !tab.meta.is_dirty || !tab.meta.can_save_in_place() {
+            if !tab.meta.is_file_backed() {
+                continue;
+            }
+            if tab.conflict {
+                issues.push(QuitIssue {
+                    title: tab.display_title(cx),
+                    reason: "Changed on disk (conflict)".to_string(),
+                });
+                continue;
+            }
+            if !tab.meta.is_dirty || !tab.meta.can_save_in_place() {
                 continue;
             }
             let (Some(path), Some(enc), Some(eol)) = (
@@ -1099,7 +1212,10 @@ impl Workspace {
                 tab.meta.file_encoding,
                 tab.meta.file_eol,
             ) else {
-                failed.push(tab.display_title(cx));
+                issues.push(QuitIssue {
+                    title: tab.display_title(cx),
+                    reason: "Incomplete file metadata".to_string(),
+                });
                 continue;
             };
             let observed = file_mtime_ms(&path);
@@ -1108,6 +1224,10 @@ impl Workspace {
             {
                 tab.conflict = true;
                 tab.stale = true;
+                issues.push(QuitIssue {
+                    title: tab.display_title(cx),
+                    reason: "Changed on disk (conflict)".to_string(),
+                });
                 continue;
             }
             let text = tab.editor.read(cx).value().to_string();
@@ -1121,13 +1241,53 @@ impl Workspace {
                     tab.stale = false;
                     tab.conflict = false;
                 }
-                Err(_) => failed.push(tab.display_title(cx)),
+                Err(e) => {
+                    issues.push(QuitIssue {
+                        title: tab.display_title(cx),
+                        reason: format!("Save failed: {e}"),
+                    });
+                }
             }
         }
         self.persist_index();
-        if !failed.is_empty() {
-            self.flash(format!("Flush failed: {}", failed.join(", ")));
+        issues
+    }
+
+    /// Attempts a clean quit. Returns `true` when safe to call `cx.quit()`,
+    /// or `false` when conflicted/failed-flush tabs require user confirmation.
+    pub fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.save_window_bounds(window);
+        let issues = self.flush_all_before_quit(cx);
+        if issues.is_empty() {
+            true
+        } else {
+            self.palette = None;
+            self.quit_confirm = Some(QuitConfirmState { issues });
+            cx.notify();
+            false
         }
+    }
+
+    pub fn cancel_quit_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.quit_confirm = None;
+        if let Some(id) = self
+            .tabs
+            .iter()
+            .find(|t| t.conflict)
+            .map(|t| t.meta.id)
+        {
+            self.active_tab_id = Some(id);
+            self.scroll_to_active_tab();
+        }
+        self.focus_active_editor(window, cx);
+        cx.notify();
+    }
+
+    pub fn force_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_window_bounds(window);
+        self.persist_index();
+        self.quit_confirm = None;
+        cx.quit();
     }
 
     pub fn select_tab(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
@@ -1137,6 +1297,7 @@ impl Workspace {
             self.active_tab_id = Some(id);
             self.palette = None;
             self.reconcile_active_tab(window, cx);
+            self.scroll_to_active_tab();
             if self.find_open {
                 self.sync_active_find_query(cx);
             }
@@ -1191,12 +1352,17 @@ impl Workspace {
                     return;
                 }
             }
+            if let Some(path) = self.tabs[pos].meta.file_path.clone() {
+                let rec = ClosedTabRecord::File(path);
+                self.push_closed_tab(rec);
+            }
             let _ = self.store.delete_tab_content(id);
             self.tabs.remove(pos);
         } else {
             self.flush_debounced_now(cx);
             self.tabs[pos].meta.open = false;
             self.tabs[pos].meta.closed_at = Some(now_ms());
+            self.push_closed_tab(ClosedTabRecord::Internal(id));
         }
 
         if self.active_tab_id == Some(id) {
@@ -1205,10 +1371,78 @@ impl Workspace {
         if self.open_tabs().is_empty() {
             self.new_note(window, cx);
         } else {
+            self.scroll_to_active_tab();
             self.persist_index();
             self.focus_active_editor(window, cx);
             cx.notify();
         }
+    }
+
+    fn push_closed_tab(&mut self, record: ClosedTabRecord) {
+        self.closed_tabs.retain(|r| r != &record);
+        self.closed_tabs.push(record);
+        if self.closed_tabs.len() > MAX_CLOSED_TABS {
+            let drain = self.closed_tabs.len() - MAX_CLOSED_TABS;
+            self.closed_tabs.drain(0..drain);
+        }
+    }
+
+    pub fn reopen_closed_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        while let Some(record) = self.closed_tabs.pop() {
+            match record {
+                ClosedTabRecord::Internal(id) => {
+                    if self.tabs.iter().any(|t| t.meta.id == id) {
+                        self.select_tab(id, window, cx);
+                        self.flash("Reopened closed note");
+                        cx.notify();
+                        return;
+                    }
+                }
+                ClosedTabRecord::File(path) => {
+                    if path.is_file() {
+                        self.open_file_path(path, window, cx);
+                        self.flash("Reopened closed file");
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+        }
+        self.flash("No recently closed tabs");
+        cx.notify();
+    }
+
+    pub fn active_line_count(&self, cx: &gpui_kit::App) -> usize {
+        self.active_tab()
+            .map(|t| t.editor.read(cx).value().lines().count().max(1))
+            .unwrap_or(1)
+    }
+
+    pub fn apply_go_to_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.palette_input.read(cx).value().to_string();
+        let line_count = self.active_line_count(cx);
+        let Some((line_1, col_1)) = parse_line_col(&raw, line_count) else {
+            self.flash("Enter a line number or line:col (e.g. 42 or 42:12)");
+            cx.notify();
+            return;
+        };
+        let Some(tab) = self.active_tab() else {
+            self.palette = None;
+            cx.notify();
+            return;
+        };
+        let line_0 = line_1 - 1;
+        let col_0 = col_1 - 1;
+        tab.editor.update(cx, |s, cx| {
+            s.set_cursor_position(Position::new(line_0 as u32, col_0 as u32), window, cx);
+        });
+        if let Some(t) = self.active_tab_mut() {
+            t.meta.view_mode = ViewMode::Raw;
+        }
+        self.palette = None;
+        self.focus_active_editor(window, cx);
+        self.flash(format!("Jumped to Ln {line_1}, Col {col_1}"));
+        cx.notify();
     }
 
     pub fn close_other_tabs_except(
@@ -1220,8 +1454,8 @@ impl Workspace {
         let ids: Vec<TabId> = self
             .open_tabs()
             .into_iter()
+            .filter(|t| t.meta.id != keep_id && !t.meta.pinned)
             .map(|t| t.meta.id)
-            .filter(|id| *id != keep_id)
             .collect();
         for id in ids {
             self.close_tab(id, window, cx);
@@ -1234,12 +1468,18 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let open: Vec<TabId> = self.open_tabs().into_iter().map(|t| t.meta.id).collect();
-        let Some(idx) = open.iter().position(|id| *id == anchor_id) else {
+        let open: Vec<(TabId, bool)> = self
+            .open_tabs()
+            .into_iter()
+            .map(|t| (t.meta.id, t.meta.pinned))
+            .collect();
+        let Some(idx) = open.iter().position(|(id, _)| *id == anchor_id) else {
             return;
         };
-        for id in open.into_iter().skip(idx + 1) {
-            self.close_tab(id, window, cx);
+        for (id, pinned) in open.into_iter().skip(idx + 1) {
+            if !pinned {
+                self.close_tab(id, window, cx);
+            }
         }
     }
 
@@ -1268,6 +1508,17 @@ impl Workspace {
         self.persist_index();
     }
 
+    pub fn scroll_to_active_tab(&self) {
+        let open = self.open_tabs();
+        let pinned_count = open.iter().filter(|t| t.meta.pinned).count();
+        if let Some(active_id) = self.active_tab_id
+            && let Some(ix) = open.iter().position(|t| t.meta.id == active_id)
+            && ix >= pinned_count
+        {
+            self.tab_bar_scroll.scroll_to_item(ix - pinned_count);
+        }
+    }
+
     pub fn toggle_pin(&mut self, id: TabId) {
         if let Some(t) = self.tabs.iter_mut().find(|t| t.meta.id == id) {
             t.meta.pinned = !t.meta.pinned;
@@ -1277,33 +1528,48 @@ impl Workspace {
         self.persist_index();
     }
 
-    pub fn reveal_tab_in_explorer(&mut self, id: TabId) {
-        let Some(path) = self
-            .tabs
-            .iter()
-            .find(|t| t.meta.id == id)
-            .and_then(|t| t.meta.file_path.clone())
-        else {
-            self.flash("Internal note has no file on disk");
+    fn tab_disk_path(&self, id: TabId) -> Option<(PathBuf, bool)> {
+        let tab = self.tabs.iter().find(|t| t.meta.id == id)?;
+        if let Some(path) = tab.meta.file_path.as_ref() {
+            Some((path.clone(), true))
+        } else {
+            Some((self.store.tab_content_path(id), false))
+        }
+    }
+
+    pub fn reveal_tab_in_explorer(&mut self, id: TabId, cx: &mut Context<Self>) {
+        let Some((path, is_file)) = self.tab_disk_path(id) else {
             return;
         };
+        if !is_file
+            && let Some(tab) = self.tabs.iter_mut().find(|t| t.meta.id == id)
+            && (!path.exists() || tab.content_dirty_disk)
+        {
+            let text = tab.editor.read(cx).value();
+            if self.store.save_tab_content(id, text.as_ref()).is_ok() {
+                tab.content_dirty_disk = false;
+            }
+        }
         #[cfg(target_os = "windows")]
         {
-            let _ = std::process::Command::new("explorer")
-                .arg(format!("/select,{}", path.display()))
-                .spawn();
+            if path.exists() {
+                let _ = std::process::Command::new("explorer")
+                    .arg(format!("/select,{}", path.display()))
+                    .spawn();
+            } else if let Some(parent) = path.parent() {
+                let _ = std::process::Command::new("explorer").arg(parent).spawn();
+            }
         }
     }
 
     pub fn copy_tab_path(&mut self, id: TabId, cx: &mut Context<Self>) {
-        if let Some(path) = self
-            .tabs
-            .iter()
-            .find(|t| t.meta.id == id)
-            .and_then(|t| t.meta.file_path.as_ref())
-        {
+        if let Some((path, is_file)) = self.tab_disk_path(id) {
             cx.write_to_clipboard(ClipboardItem::new_string(path.display().to_string()));
-            self.flash("Copied file path");
+            self.flash(if is_file {
+                "Copied file path"
+            } else {
+                "Copied note path"
+            });
         }
     }
 
@@ -1344,11 +1610,12 @@ impl Workspace {
         meta.title = entry.title;
         meta.tags = entry.tags;
         meta.view_mode = entry.view_mode;
-        let (editor, sub) = create_editor_state(
+        let (editor, spell_decorations, sub) = create_editor_state(
             &entry.content,
             LanguageId::Markdown,
             false,
             &self.settings,
+            &self.spell_checker,
             meta.id,
             window,
             cx,
@@ -1356,6 +1623,7 @@ impl Workspace {
         self.tabs.push(OpenTab {
             meta,
             editor,
+            spell_decorations,
             pristine_content: None,
             saved_encoding: None,
             saved_eol: None,
@@ -1366,6 +1634,7 @@ impl Workspace {
         });
         self.active_tab_id = Some(id);
         self.palette = None;
+        self.scroll_to_active_tab();
         self.flush_debounced_now(cx);
         self.focus_active_editor(window, cx);
         self.flash("Restored note from Trash Bin");
@@ -1417,6 +1686,7 @@ impl Workspace {
         if let Some(hwnd) = self.hwnd {
             zpad_platform::windows_shell::apply_window_theme(hwnd, Theme::global(cx).is_dark());
         }
+        self.refresh_all_spell_check(cx);
         self.flash(format!(
             "Theme: {} ({})",
             self.settings.theme_preset.display_label(),
@@ -1442,6 +1712,7 @@ impl Workspace {
         if let Some(hwnd) = self.hwnd {
             zpad_platform::windows_shell::apply_window_theme(hwnd, Theme::global(cx).is_dark());
         }
+        self.refresh_all_spell_check(cx);
         self.flash(format!(
             "Theme: {} {}",
             preset.display_label(),
@@ -1594,16 +1865,68 @@ impl Workspace {
         (current, total, invalid)
     }
 
+    pub fn refresh_tab_spell_check(&self, tab_id: TabId, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.iter().find(|t| t.meta.id == tab_id) else {
+            return;
+        };
+        if !self.settings.spell_check {
+            tab.spell_decorations.clear(cx);
+            return;
+        }
+        let tokens = ZedTokens::for_preset(self.settings.theme_preset, Theme::global(cx).is_dark());
+        let (text, cursor, has_selection) = {
+            let state = tab.editor.read(cx);
+            let sel = state.selected_range();
+            (state.value().to_string(), state.cursor(), !sel.is_empty())
+        };
+        let ranges = self.spell_checker.check_ranges(&text);
+        let decos = build_spell_decorations(ranges, cursor, has_selection, tokens);
+        tab.spell_decorations.set(decos, cx);
+    }
+
+    pub fn refresh_all_spell_check(&self, cx: &mut Context<Self>) {
+        let ids: Vec<TabId> = self.tabs.iter().map(|t| t.meta.id).collect();
+        for id in ids {
+            self.refresh_tab_spell_check(id, cx);
+        }
+    }
+
+    pub fn dispatch_editor_action(
+        &mut self,
+        action: Box<dyn Action>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_active_editor(window, cx);
+        window.dispatch_action(action, cx);
+    }
+
     pub fn apply_editor_setting(&mut self, which: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         let _ = self.settings_store.update(|s| match which {
             "wrap" => s.soft_wrap = !s.soft_wrap,
             "numbers" => s.line_numbers = !s.line_numbers,
             "whitespace" => s.show_whitespace = !s.show_whitespace,
+            "spell_check" => s.spell_check = !s.spell_check,
             "title_bar" => s.show_title_bar = !s.show_title_bar,
             _ => {}
         });
         self.settings = self.settings_store.get();
-        if which != "title_bar" {
+        if which == "spell_check" {
+            let enabled = self.settings.spell_check;
+            let checker_opt: Option<Rc<dyn SpellChecker>> =
+                enabled.then(|| Rc::new(self.spell_checker.clone()) as Rc<dyn SpellChecker>);
+            for tab in &self.tabs {
+                tab.editor.update(cx, |s, cx| {
+                    s.set_spell_checker(checker_opt.clone(), cx);
+                });
+            }
+            self.refresh_all_spell_check(cx);
+            self.flash(if enabled {
+                "Spell check: on"
+            } else {
+                "Spell check: off"
+            });
+        } else if which != "title_bar" {
             let wrap = self.settings.soft_wrap;
             let nums = self.settings.line_numbers;
             let ws = self.settings.show_whitespace;
@@ -1619,10 +1942,14 @@ impl Workspace {
         cx.notify();
     }
 
-    pub fn ui_scale(&self) -> f32 {
+    pub fn ui_scale_for(ui_font_size: f32) -> f32 {
         // 19.0 is the internal layout unit behind render.rs chrome metrics; keeping it
         // preserves the exact 22px UI visual proportions as the new default baseline.
-        (self.settings.ui_font_size / 19.0).clamp(0.5, 1.5)
+        (ui_font_size / 19.0).clamp(0.5, 1.5)
+    }
+
+    pub fn ui_scale(&self) -> f32 {
+        Self::ui_scale_for(self.settings.ui_font_size)
     }
 
     pub fn adjust_ui_zoom(&mut self, delta: f32, reset: bool, cx: &mut Context<Self>) {
@@ -1635,7 +1962,10 @@ impl Workspace {
             s.clamp_font_size();
         });
         self.settings = self.settings_store.get();
-        Theme::global_mut(cx).font_size = px(self.settings.ui_font_size);
+        let rem_size = 16.0 * self.ui_scale();
+        Theme::update(cx, |theme| {
+            theme.font_size = px(rem_size);
+        });
         self.flash(format!("UI size: {:.0}px", self.settings.ui_font_size));
         cx.notify();
     }
@@ -1650,7 +1980,10 @@ impl Workspace {
             s.clamp_font_size();
         });
         self.settings = self.settings_store.get();
-        Theme::global_mut(cx).mono_font_size = px(self.settings.font_size);
+        let font_size = self.settings.font_size;
+        Theme::update(cx, |theme| {
+            theme.mono_font_size = px(font_size);
+        });
         self.flash(format!("Font size: {:.1}px", self.settings.font_size));
         cx.notify();
     }
@@ -1691,6 +2024,7 @@ impl Workspace {
             PaletteKind::Eols => "Filter line endings…",
             PaletteKind::Themes => "Select color theme…",
             PaletteKind::RenameMeta => "Search…",
+            PaletteKind::GoToLine => "Line or line:col (e.g. 42 or 42:12)",
         };
         self.palette = Some(kind);
         self.palette_selected = 0;
@@ -1840,6 +2174,8 @@ impl Workspace {
                     ("preview", "markdown: toggle preview", "switch between raw and preview", PaletteIcon::Preview, Some("ctrl-m")),
                     ("find", "editor: find", "search in current file", PaletteIcon::Search, Some("ctrl-f")),
                     ("replace", "editor: replace", "find and replace in current file", PaletteIcon::Search, Some("ctrl-h")),
+                    ("goto_line", "editor: go to line", "jump to line or line:col", PaletteIcon::Lines, Some("ctrl-g")),
+                    ("reopen_tab", "pane: reopen closed tab", "restore most recently closed tab", PaletteIcon::Recent, Some("ctrl-shift-t")),
                     ("pin", "pane: toggle pin tab", "pin or unpin active tab", PaletteIcon::Pin, None),
                     ("rename", "note: rename and tags", "edit note title and tags", PaletteIcon::Rename, Some("f2")),
                     ("close", "pane: close active item", "close the active tab", PaletteIcon::Close, Some("ctrl-w")),
@@ -1850,6 +2186,17 @@ impl Workspace {
                     ("wrap", "editor: toggle soft wrap", "wrap long lines inside viewport", PaletteIcon::Wrap, None),
                     ("numbers", "editor: toggle line numbers", "show or hide gutter", PaletteIcon::Lines, None),
                     ("whitespace", "editor: toggle invisibles", "show spaces and tab markers", PaletteIcon::Whitespace, None),
+                    ("spell_check", "editor: toggle spell check", "underline misspelled words using os dictionary", PaletteIcon::SpellCheck, None),
+                    ("select_next", "selection: select next occurrence", "add cursor at next match", PaletteIcon::Search, Some("ctrl-d")),
+                    ("select_all_occ", "selection: select all occurrences", "add cursors at all matches", PaletteIcon::Search, Some("ctrl-shift-l")),
+                    ("add_cursor_above", "editor: add cursor above", "add cursor on previous line", PaletteIcon::Lines, Some("ctrl-alt-up")),
+                    ("add_cursor_below", "editor: add cursor below", "add cursor on next line", PaletteIcon::Lines, Some("ctrl-alt-down")),
+                    ("toggle_comments", "editor: toggle line comment", "comment or uncomment selected lines", PaletteIcon::Rename, Some("ctrl-/")),
+                    ("move_line_up", "editor: move line up", "move selected lines up", PaletteIcon::Lines, Some("alt-up")),
+                    ("move_line_down", "editor: move line down", "move selected lines down", PaletteIcon::Lines, Some("alt-down")),
+                    ("copy_line_up", "editor: duplicate line up", "copy selected lines above", PaletteIcon::Lines, Some("shift-alt-up")),
+                    ("copy_line_down", "editor: duplicate line down", "copy selected lines below", PaletteIcon::Lines, Some("shift-alt-down")),
+                    ("delete_line", "editor: delete line", "delete current or selected lines", PaletteIcon::Trash, Some("ctrl-shift-k")),
                     ("title_bar", "view: toggle title bar", "show or hide top title bar", PaletteIcon::Lines, None),
                     ("lang", "language selector: toggle", "set syntax highlighting grammar", PaletteIcon::Language, None),
                     ("enc", "file: select encoding", "select file save encoding", PaletteIcon::Encoding, None),
@@ -2030,13 +2377,17 @@ impl Workspace {
                     })
                     .collect()
             }
-            PaletteKind::RenameMeta => Vec::new(),
+            PaletteKind::RenameMeta | PaletteKind::GoToLine => Vec::new(),
         };
         items.sort_by_key(|a| std::cmp::Reverse(a.score));
         items
     }
 
     fn confirm_palette_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette == Some(PaletteKind::GoToLine) {
+            self.apply_go_to_line(window, cx);
+            return;
+        }
         let items = self.filtered_palette_items(cx);
         if let Some(item) = items.get(self.palette_selected) {
             let id = item.id.clone();
@@ -2127,6 +2478,8 @@ impl Workspace {
                     "preview" => self.toggle_preview(window, cx),
                     "find" => self.open_find_bar(false, window, cx),
                     "replace" => self.open_find_bar(true, window, cx),
+                    "goto_line" => self.open_palette(PaletteKind::GoToLine, window, cx),
+                    "reopen_tab" => self.reopen_closed_tab(window, cx),
                     "themes" => self.open_palette(PaletteKind::Themes, window, cx),
                     "pin" => {
                         if let Some(id) = self.active_tab_id {
@@ -2154,6 +2507,17 @@ impl Workspace {
                     "wrap" => self.apply_editor_setting("wrap", window, cx),
                     "numbers" => self.apply_editor_setting("numbers", window, cx),
                     "whitespace" => self.apply_editor_setting("whitespace", window, cx),
+                    "spell_check" => self.apply_editor_setting("spell_check", window, cx),
+                    "select_next" => self.dispatch_editor_action(Box::new(SelectNextOccurrence), window, cx),
+                    "select_all_occ" => self.dispatch_editor_action(Box::new(SelectAllOccurrences), window, cx),
+                    "add_cursor_above" => self.dispatch_editor_action(Box::new(AddCursorAbove), window, cx),
+                    "add_cursor_below" => self.dispatch_editor_action(Box::new(AddCursorBelow), window, cx),
+                    "toggle_comments" => self.dispatch_editor_action(Box::new(ToggleComments), window, cx),
+                    "move_line_up" => self.dispatch_editor_action(Box::new(MoveLineUp), window, cx),
+                    "move_line_down" => self.dispatch_editor_action(Box::new(MoveLineDown), window, cx),
+                    "copy_line_up" => self.dispatch_editor_action(Box::new(CopyLineUp), window, cx),
+                    "copy_line_down" => self.dispatch_editor_action(Box::new(CopyLineDown), window, cx),
+                    "delete_line" => self.dispatch_editor_action(Box::new(DeleteLine), window, cx),
                     "title_bar" => self.apply_editor_setting("title_bar", window, cx),
                     "lang" => self.open_palette(PaletteKind::Languages, window, cx),
                     "enc" => self.open_palette(PaletteKind::Encodings, window, cx),
@@ -2168,9 +2532,9 @@ impl Workspace {
                     "ui_zoom_out" => self.adjust_ui_zoom(-1.0, false, cx),
                     "ui_zoom_reset" => self.adjust_ui_zoom(0.0, true, cx),
                     "quit" => {
-                        self.save_window_bounds(window);
-                        self.flush_all_before_quit(cx);
-                        cx.quit();
+                        if self.request_quit(window, cx) {
+                            cx.quit();
+                        }
                     }
                     _ => {}
                 }
@@ -2192,7 +2556,7 @@ impl Workspace {
                     self.focus_active_editor(window, cx);
                 }
             }
-            PaletteKind::RenameMeta => {}
+            PaletteKind::RenameMeta | PaletteKind::GoToLine => {}
         }
     }
 }
@@ -2200,6 +2564,18 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_line_col_handles_formats_and_clamps() {
+        assert_eq!(parse_line_col("12", 50), Some((12, 1)));
+        assert_eq!(parse_line_col(" 12:8 ", 50), Some((12, 8)));
+        assert_eq!(parse_line_col("12,4", 50), Some((12, 4)));
+        assert_eq!(parse_line_col("999", 50), Some((50, 1)));
+        assert_eq!(parse_line_col("0:0", 50), Some((1, 1)));
+        assert_eq!(parse_line_col("", 50), None);
+        assert_eq!(parse_line_col("abc", 50), None);
+        assert_eq!(parse_line_col("5", 0), None);
+    }
 
     #[test]
     fn sanitize_suggested_filename_strips_invalid_chars() {

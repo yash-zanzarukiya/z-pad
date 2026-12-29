@@ -10,7 +10,7 @@
 
 use gpui_kit::{
     App, Hsla, SharedString, Window,
-    component::{Theme, ThemeConfig, ThemeMode as KitThemeMode},
+    component::{Theme, ThemeConfig},
     px,
 };
 use std::rc::Rc;
@@ -19,8 +19,6 @@ use zpad_core::{Settings, ThemeMode, ThemePreset};
 const VERCEL_DARK_JSON: &str = r##"{
   "name": "Vercel Dark",
   "mode": "dark",
-  "font.size": 13,
-  "mono_font.size": 14,
   "radius": 6,
   "radius.lg": 8,
   "shadow": false,
@@ -163,8 +161,6 @@ const VERCEL_DARK_JSON: &str = r##"{
 const VERCEL_LIGHT_JSON: &str = r##"{
   "name": "Vercel Light",
   "mode": "light",
-  "font.size": 13,
-  "mono_font.size": 14,
   "radius": 6,
   "radius.lg": 8,
   "shadow": false,
@@ -307,8 +303,6 @@ const VERCEL_LIGHT_JSON: &str = r##"{
 const ZED_ONE_DARK_JSON: &str = r##"{
   "name": "One Dark",
   "mode": "dark",
-  "font.size": 13,
-  "mono_font.size": 14,
   "radius": 6,
   "radius.lg": 8,
   "shadow": false,
@@ -451,8 +445,6 @@ const ZED_ONE_DARK_JSON: &str = r##"{
 const ZED_ONE_LIGHT_JSON: &str = r##"{
   "name": "One Light",
   "mode": "light",
-  "font.size": 13,
-  "mono_font.size": 14,
   "radius": 6,
   "radius.lg": 8,
   "shadow": false,
@@ -813,8 +805,11 @@ pub fn install_and_apply(settings: &Settings, window: Option<&mut Window>, cx: &
     let preset = settings.theme_preset;
     let ui_font = crate::normalize_ui_font(&settings.ui_font_family);
     let ui_font_size = settings.ui_font_size;
-    let mono_font = settings.mono_font_family.as_str();
+    let mono_font = settings.mono_font_family.clone();
     let mono_font_size = settings.font_size;
+    // Scale GPUI Kit's 16px default rem root by the same ui_scale factor as custom chrome
+    // so PopupMenu, Kbd, Input, and Tooltips stay aligned with tabs, toolbar, and status bar.
+    let rem_size = 16.0 * crate::workspace::Workspace::ui_scale_for(ui_font_size);
     let (dark_json, light_json) = match preset {
         ThemePreset::Vercel => (VERCEL_DARK_JSON, VERCEL_LIGHT_JSON),
         ThemePreset::ZedOne => (ZED_ONE_DARK_JSON, ZED_ONE_LIGHT_JSON),
@@ -842,24 +837,20 @@ pub fn install_and_apply(settings: &Settings, window: Option<&mut Window>, cx: &
         }
     };
 
-    let theme = Theme::global_mut(cx);
-    theme.dark_theme = dark_rc.clone();
-    theme.light_theme = light_rc.clone();
-    if want_dark {
-        theme.apply_config(&dark_rc);
-    } else {
-        theme.apply_config(&light_rc);
-    }
-    theme.font_family = SharedString::from(ui_font);
-    theme.font_size = px(ui_font_size);
-    theme.mono_font_family = SharedString::from(mono_font.to_string());
-    theme.mono_font_size = px(mono_font_size);
-    theme.focus_ring = false;
-
-    let kit_mode = if want_dark {
-        KitThemeMode::Dark
-    } else {
-        KitThemeMode::Light
-    };
-    Theme::change(kit_mode, window, cx);
+    // Use Theme::update (reload_mode = false) so apply_config() runs once and our font,
+    // rem scale, and focus_ring overrides are never overwritten by a second config reload.
+    Theme::update(cx, |theme| {
+        theme.dark_theme = dark_rc.clone();
+        theme.light_theme = light_rc.clone();
+        if want_dark {
+            theme.apply_config(&dark_rc);
+        } else {
+            theme.apply_config(&light_rc);
+        }
+        theme.font_family = SharedString::from(ui_font);
+        theme.font_size = px(rem_size);
+        theme.mono_font_family = SharedString::from(mono_font);
+        theme.mono_font_size = px(mono_font_size);
+        theme.focus_ring = false;
+    });
 }

@@ -1,6 +1,9 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod actions;
 mod icons;
 mod render;
+mod spell_check;
 mod workspace;
 mod zed_theme;
 
@@ -66,10 +69,13 @@ pub fn apply_kit_theme(settings: &Settings, window: Option<&mut Window>, cx: &mu
 fn bind_keys_with_overrides(cx: &mut App, overrides: &KeymapConfig) {
     let mut bindings = vec![
         KeyBinding::new("ctrl-n", NewNote, None),
+        KeyBinding::new("ctrl-t", NewNote, None),
         KeyBinding::new("ctrl-o", OpenFile, None),
         KeyBinding::new("ctrl-s", SaveFile, None),
         KeyBinding::new("f12", SaveFileAs, None),
         KeyBinding::new("ctrl-w", CloseTab, None),
+        KeyBinding::new("ctrl-shift-t", ReopenClosedTab, None),
+        KeyBinding::new("ctrl-g", GoToLine, None),
         KeyBinding::new("ctrl-tab", NextTab, None),
         KeyBinding::new("ctrl-shift-tab", PrevTab, None),
         KeyBinding::new("ctrl-m", TogglePreview, None),
@@ -92,6 +98,48 @@ fn bind_keys_with_overrides(cx: &mut App, overrides: &KeymapConfig) {
         KeyBinding::new("ctrl-shift-backspace", DeleteNoteToBin, None),
         KeyBinding::new("escape", Dismiss, None),
         KeyBinding::new("ctrl-q", Quit, None),
+        // Built-in gpui-kit editor actions (scoped to code editor context so
+        // ordinary inputs and overlays keep their own navigation/editing keys).
+        KeyBinding::new(
+            "ctrl-d",
+            gpui_kit::component::input::SelectNextOccurrence,
+            Some("Input && mode == editor"),
+        ),
+        KeyBinding::new(
+            "ctrl-shift-l",
+            gpui_kit::component::input::SelectAllOccurrences,
+            Some("Input && mode == editor"),
+        ),
+        KeyBinding::new(
+            "ctrl-/",
+            gpui_kit::component::input::ToggleComments,
+            Some("Input && mode == editor"),
+        ),
+        KeyBinding::new(
+            "alt-up",
+            gpui_kit::component::input::MoveLineUp,
+            Some("Input && mode == editor"),
+        ),
+        KeyBinding::new(
+            "alt-down",
+            gpui_kit::component::input::MoveLineDown,
+            Some("Input && mode == editor"),
+        ),
+        KeyBinding::new(
+            "shift-alt-up",
+            gpui_kit::component::input::CopyLineUp,
+            Some("Input && mode == editor"),
+        ),
+        KeyBinding::new(
+            "shift-alt-down",
+            gpui_kit::component::input::CopyLineDown,
+            Some("Input && mode == editor"),
+        ),
+        KeyBinding::new(
+            "ctrl-shift-k",
+            gpui_kit::component::input::DeleteLine,
+            Some("Input && mode == editor"),
+        ),
     ];
 
     for (action_name, chord) in &overrides.bindings {
@@ -227,15 +275,16 @@ fn main() {
                     })
                     .detach();
 
-                // Always flush dirty files & persist validated bounds on OS close / Alt+F4
+                // Flush dirty files & persist bounds on OS close / Alt+F4; prompt if conflicted or flush fails.
                 let weak_view = view.downgrade();
                 window.on_window_should_close(cx, move |window, cx| {
-                    let _ = weak_view.update(cx, |ws, cx| {
-                        ws.save_window_bounds(window);
-                        ws.flush_all_before_quit(cx);
-                    });
-                    cx.quit();
-                    true
+                    let allow = weak_view
+                        .update(cx, |ws, cx| ws.request_quit(window, cx))
+                        .unwrap_or(true);
+                    if allow {
+                        cx.quit();
+                    }
+                    allow
                 });
 
                 view
@@ -295,16 +344,29 @@ fn main() {
                                 });
                             }
                             ShellEvent::QuitRequested => {
-                                cx.update(|cx| {
-                                    let _ = win_handle.update(cx, |_, window, cx| {
-                                        view.update(cx, |ws, cx| {
-                                            ws.save_window_bounds(window);
-                                            ws.flush_all_before_quit(cx);
-                                        });
-                                    });
-                                    cx.quit();
+                                let allow = cx.update(|cx| {
+                                    win_handle
+                                        .update(cx, |_, window, cx| {
+                                            view.update(cx, |ws, cx| ws.request_quit(window, cx))
+                                        })
+                                        .unwrap_or(true)
                                 });
-                                return;
+                                if allow {
+                                    cx.update(|cx| cx.quit());
+                                    return;
+                                }
+                                #[cfg(target_os = "windows")]
+                                {
+                                    let hwnd = cx.update(|cx| view.read(cx).hwnd);
+                                    if let Some(hwnd) = hwnd {
+                                        zpad_platform::windows_shell::bring_to_front(hwnd);
+                                    }
+                                }
+                                cx.update(|cx| {
+                                    let _ = win_handle.update(cx, |_, window, _| {
+                                        window.activate_window();
+                                    });
+                                });
                             }
                         }
                     }

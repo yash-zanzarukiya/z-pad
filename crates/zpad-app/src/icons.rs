@@ -23,15 +23,18 @@ pub const CHEVRON_DOWN: &[u8] = include_bytes!("../../../assets/icons/zed/chevro
 pub const CLOSE: &[u8] = include_bytes!("../../../assets/icons/zed/close.svg");
 pub const PLUS: &[u8] = include_bytes!("../../../assets/icons/zed/plus.svg");
 pub const EYE: &[u8] = include_bytes!("../../../assets/icons/zed/eye.svg");
+pub const EYE_OFF: &[u8] = include_bytes!("../../../assets/icons/zed/eye_off.svg");
 pub const FILE_GENERIC: &[u8] = include_bytes!("../../../assets/icons/zed/file_generic.svg");
 pub const FILE_CODE: &[u8] = include_bytes!("../../../assets/icons/zed/file_code.svg");
 pub const FILE_NOTE: &[u8] = include_bytes!("../../../assets/icons/zed/file_doc.svg");
+pub const ESCAPE: &[u8] = include_bytes!("../../../assets/icons/zed/escape.svg");
 pub const FILE_CONFIG: &[u8] = include_bytes!("../../../assets/icons/zed/file_toml.svg");
 pub const FILE_MARKDOWN: &[u8] = include_bytes!("../../../assets/icons/zed/file_markdown.svg");
 pub const FILE_RUST: &[u8] = include_bytes!("../../../assets/icons/zed/file_rust.svg");
 pub const FOLDER: &[u8] = include_bytes!("../../../assets/icons/zed/folder.svg");
 pub const FOLDER_OPEN: &[u8] = include_bytes!("../../../assets/icons/zed/folder_open.svg");
 pub const PIN: &[u8] = include_bytes!("../../../assets/icons/zed/pin.svg");
+pub const UNPIN: &[u8] = include_bytes!("../../../assets/icons/zed/unpin.svg");
 pub const TRASH: &[u8] = include_bytes!("../../../assets/icons/zed/trash.svg");
 pub const COPY: &[u8] = include_bytes!("../../../assets/icons/zed/copy.svg");
 pub const CHECK: &[u8] = include_bytes!("../../../assets/icons/zed/check.svg");
@@ -39,7 +42,8 @@ pub const ALERT: &[u8] = include_bytes!("../../../assets/icons/zed/warning.svg")
 pub const INFO: &[u8] = include_bytes!("../../../assets/icons/zed/info.svg");
 pub const REFRESH: &[u8] = include_bytes!("../../../assets/icons/zed/rotate_cw.svg");
 pub const EDIT: &[u8] = include_bytes!("../../../assets/icons/zed/pencil.svg");
-pub const MORE: &[u8] = include_bytes!("../../../assets/icons/zed/ellipsis.svg");
+pub const FILTER: &[u8] = include_bytes!("../../../assets/icons/zed/filter.svg");
+pub const WRAP_TEXT: &[u8] = include_bytes!("../../../assets/icons/zed/text_wrap.svg");
 pub const COMMAND: &[u8] = include_bytes!("../../../assets/icons/zed/terminal.svg");
 pub const HASH: &[u8] = include_bytes!("../../../assets/icons/zed/hash.svg");
 pub const SETTINGS: &[u8] = include_bytes!("../../../assets/icons/zed/settings.svg");
@@ -61,13 +65,6 @@ pub const SAVE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0
   <path d="M5.25 2.5V5.75H10.25V2.5M5 13.5V9.25H11V13.5" stroke="currentColor" stroke-width="1.15" stroke-linejoin="round"/>
 </svg>"#;
 
-pub const WRAP_TEXT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
-  <path d="M2.25 4H13.75" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>
-  <path d="M2.25 8H11.5C12.75 8 13.75 9 13.75 10.25C13.75 11.5 12.75 12.5 11.5 12.5H9.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>
-  <path d="M10.75 10.75L9 12.5L10.75 14.25" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M2.25 12H6" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>
-</svg>"#;
-
 pub const SUN: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
   <circle cx="8" cy="8" r="2.75" stroke="currentColor" stroke-width="1.2"/>
   <path d="M8 1.75V3.1M8 12.9V14.25M1.75 8H3.1M12.9 8H14.25M3.58 3.58L4.54 4.54M11.46 11.46L12.42 12.42M12.42 3.58L11.46 4.54M4.54 11.46L3.58 12.42" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>
@@ -77,6 +74,20 @@ pub const WHITESPACE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBo
   <path d="M6.5 13V3.25H12.25M9.5 3.25V13" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/>
   <path d="M6.5 3.25C4.5 3.25 3.25 4.5 3.25 6.1C3.25 7.7 4.5 8.9 6.5 8.9" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>
 </svg>"#;
+
+pub const SPELL_CHECK: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
+  <path d="M4.2 10.5L8 2.75L11.8 10.5M5.6 7.8H10.4" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M2.5 13.1C3.25 12.4 4.0 13.8 4.75 13.1C5.5 12.4 6.25 13.8 7.0 13.1C7.75 12.4 8.5 13.8 9.25 13.1C10.0 12.4 10.75 13.8 11.5 13.1C12.25 12.4 13.0 13.8 13.5 13.1" stroke="currentColor" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"#;
+
+/// Two-icon tab scheme: `file_doc.svg` for internal notes, `escape.svg` for external files.
+pub fn tab_icon(is_file: bool) -> &'static [u8] {
+    if is_file {
+        ESCAPE
+    } else {
+        FILE_NOTE
+    }
+}
 
 pub fn file_icon_spec(lang: LanguageId, is_file: bool, tokens: ZedTokens) -> (&'static [u8], Hsla) {
     if !is_file {

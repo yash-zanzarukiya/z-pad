@@ -1,3 +1,4 @@
+pub mod spell_check;
 pub mod windows_shell;
 
 use std::path::{Path, PathBuf};

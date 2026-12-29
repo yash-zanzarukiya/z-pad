@@ -9670,6 +9670,7 @@ name = "zpad-app"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "embed-resource",
  "gpui-kit",
  "mimalloc",
  "raw-window-handle",
@@ -9697,6 +9698,7 @@ dependencies = [
  "image",
  "open",
  "tray-icon",
+ "windows 0.61.3",
  "windows-sys 0.61.2",
 ]
 

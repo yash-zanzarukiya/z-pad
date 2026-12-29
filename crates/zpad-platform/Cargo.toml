@@ -12,3 +12,4 @@ open.workspace = true
 tray-icon.workspace = true
 windows-sys.workspace = true
 image.workspace = true
+windows = { version = "0.61", features = ["Win32_Globalization", "Win32_System_Com"] }

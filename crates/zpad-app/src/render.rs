@@ -3,31 +3,34 @@ use crate::icons::{self, file_icon_spec, zed_icon};
 use crate::workspace::{PaletteIcon, PaletteKind, Workspace};
 use crate::zed_theme::ZedTokens;
 use gpui_kit::{
-    Anchor, Context, ExternalPaths, FontWeight, HighlightStyle, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement, Render, Role, SharedString,
-    StatefulInteractiveElement, StyleRefinement, Styled, TestSupportExt as _, Window,
-    WindowControlArea,
+    Anchor, ClipboardItem, Context, ExternalPaths, FontWeight, HighlightStyle, Hsla, ImageSource,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render, Role,
+    SharedString, SharedUri, StatefulInteractiveElement, StyleRefinement, Styled,
+    TestSupportExt as _, WhiteSpace, Window, WindowControlArea,
+    base::text::{CodeBlock, TextView, TextViewStyle},
     component::{
-        ActiveTheme as _, Icon, IconName, Sizable as _,
+        ActiveTheme as _, Icon, IconName, Side, Sizable as _,
         button::{Button, ButtonVariants as _},
-        input::{Editor, GutterStyle, Input},
+        input::{Editor, GutterStyle, Input, LearnSpelling},
         menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
-        text::{TextView, TextViewStyle},
     },
-    div, prelude::*, px, relative, rems, transparent_black,
+    div, point, prelude::*, px, relative, rems, rgb, rgba, transparent_black,
 };
-use std::sync::Arc;
-use zpad_core::{FileEncoding, FileEol, LanguageId, TabId, ThemeMode, ThemePreset, ViewMode};
+use std::cmp::Ordering;
+use std::path::{Path, PathBuf};
+use zpad_core::{LanguageId, TabId, ThemeMode, ThemePreset, ViewMode};
 
 #[derive(Clone)]
 struct TabDrag {
     index: usize,
     title: SharedString,
+    is_file: bool,
     preset: ThemePreset,
 }
 
 struct TabDragPreview {
     title: SharedString,
+    is_file: bool,
     preset: ThemePreset,
 }
 
@@ -35,8 +38,8 @@ impl Render for TabDragPreview {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = ZedTokens::for_preset(self.preset, cx.theme().is_dark());
         div()
-            .px(px(10.0))
-            .h(px(28.0))
+            .px(px(12.0))
+            .h(px(32.0))
             .rounded(px(4.0))
             .bg(tokens.elevated_surface_bg)
             .border_1()
@@ -44,9 +47,11 @@ impl Render for TabDragPreview {
             .shadow_md()
             .flex()
             .items_center()
-            .text_size(px(12.0))
+            .gap(px(6.5))
+            .text_size(rems(1.0))
             .text_color(tokens.text)
-            .child(self.title.clone())
+            .child(zed_icon(icons::tab_icon(self.is_file), 17.0, tokens.icon_muted))
+            .child(div().child(self.title.clone()))
     }
 }
 
@@ -68,6 +73,7 @@ fn palette_icon_svg(icon: PaletteIcon) -> &'static [u8] {
         PaletteIcon::Wrap => icons::WRAP_TEXT,
         PaletteIcon::Lines => icons::HASH,
         PaletteIcon::Whitespace => icons::WHITESPACE,
+        PaletteIcon::SpellCheck => icons::SPELL_CHECK,
         PaletteIcon::Language => icons::FILE_CODE,
         PaletteIcon::Encoding => icons::INFO,
         PaletteIcon::Eol => icons::REFRESH,
@@ -78,6 +84,160 @@ fn palette_icon_svg(icon: PaletteIcon) -> &'static [u8] {
         PaletteIcon::ZoomReset => icons::HASH,
         PaletteIcon::Quit => icons::QUIT,
         PaletteIcon::Check => icons::CHECK,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PreviewPalette {
+    canvas_bg: Hsla,
+    code_bg: Hsla,
+    inline_code_bg: Hsla,
+    border: Hsla,
+    text: Hsla,
+    muted: Hsla,
+    marker: Hsla,
+    link: Hsla,
+    link_hover: Hsla,
+    table_head_bg: Hsla,
+    table_hover: Hsla,
+    action_hover: Hsla,
+    selection: Hsla,
+    is_dark: bool,
+}
+
+impl PreviewPalette {
+    fn for_theme(preset: ThemePreset, tokens: ZedTokens, selection: Hsla) -> Self {
+        match (preset, tokens.is_dark) {
+            // Live Vercel blog dark: pure #000000 canvas, #0a0a0a code surfaces, monochrome links.
+            (ThemePreset::Vercel, true) => Self {
+                canvas_bg: rgb(0x000000).into(),
+                code_bg: rgb(0x0a0a0a).into(),
+                inline_code_bg: rgb(0x0a0a0a).into(),
+                border: rgb(0x2e2e2e).into(),
+                text: rgb(0xededed).into(),
+                muted: rgb(0xa1a1a1).into(),
+                marker: rgb(0x878787).into(),
+                link: rgb(0xededed).into(),
+                link_hover: rgb(0xa1a1a1).into(),
+                table_head_bg: rgb(0x000000).into(),
+                table_hover: rgb(0x111111).into(),
+                action_hover: rgb(0x1a1a1a).into(),
+                selection,
+                is_dark: true,
+            },
+            // Live Vercel blog light: #ffffff canvas & code body, #fafafa table head, #eaeaea rules.
+            (ThemePreset::Vercel, false) => Self {
+                canvas_bg: rgb(0xffffff).into(),
+                code_bg: rgb(0xffffff).into(),
+                inline_code_bg: rgb(0xffffff).into(),
+                border: rgb(0xeaeaea).into(),
+                text: rgb(0x171717).into(),
+                muted: rgb(0x4d4d4d).into(),
+                marker: rgb(0x8f8f8f).into(),
+                link: rgb(0x171717).into(),
+                link_hover: rgb(0x4d4d4d).into(),
+                table_head_bg: rgb(0xfafafa).into(),
+                table_hover: rgb(0xfafafa).into(),
+                action_hover: rgb(0xf2f2f2).into(),
+                selection,
+                is_dark: false,
+            },
+            _ => Self {
+                canvas_bg: tokens.editor_bg,
+                code_bg: tokens.code_block_bg,
+                inline_code_bg: tokens.inline_code_bg,
+                border: tokens.border_variant,
+                text: tokens.text,
+                muted: tokens.text_muted,
+                marker: tokens.text_placeholder,
+                link: tokens.text,
+                link_hover: tokens.text_muted,
+                table_head_bg: tokens.elevated_surface_bg,
+                table_hover: tokens.element_hover,
+                action_hover: tokens.element_hover,
+                selection,
+                is_dark: tokens.is_dark,
+            },
+        }
+    }
+}
+
+fn percent_decode_uri(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn strip_query_and_fragment(raw: &str) -> &str {
+    let no_frag = raw.split('#').next().unwrap_or(raw);
+    no_frag.split('?').next().unwrap_or(no_frag)
+}
+
+fn resolve_markdown_image_path(base_dir: Option<&Path>, raw_uri: &str) -> Option<PathBuf> {
+    let trimmed = raw_uri.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("data:")
+    {
+        return None;
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("file://") {
+        let cleaned = strip_query_and_fragment(rest);
+        let decoded = percent_decode_uri(cleaned);
+        let path_str = if cfg!(windows) {
+            let bytes = decoded.as_bytes();
+            if bytes.len() >= 3 && bytes[0] == b'/' && bytes[2] == b':' {
+                &decoded[1..]
+            } else {
+                &decoded
+            }
+        } else {
+            &decoded
+        };
+        let candidate = PathBuf::from(path_str);
+        return candidate.is_file().then_some(candidate);
+    }
+
+    let cleaned = strip_query_and_fragment(trimmed);
+    let decoded = percent_decode_uri(cleaned);
+    let path = Path::new(&decoded);
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base_dir?.join(path)
+    };
+    candidate.is_file().then_some(candidate)
+}
+
+fn resolve_markdown_image(base_dir: Option<&Path>, uri: &SharedUri) -> ImageSource {
+    if let Some(path) = resolve_markdown_image_path(base_dir, uri.as_ref()) {
+        ImageSource::from(path)
+    } else {
+        uri.clone().into()
     }
 }
 
@@ -188,7 +348,9 @@ impl Render for Workspace {
         let banner = self.render_banners(s, tokens, cx);
         let main_area = self.render_main_area(win_w, tokens, cx);
         let status_bar = self.render_status_bar(win_w, s, tokens, cx);
-        let overlay = self.render_palette_overlay(s, tokens, cx);
+        let overlay = self
+            .render_quit_confirm_overlay(s, tokens, cx)
+            .or_else(|| self.render_palette_overlay(s, tokens, cx));
 
         root.when_some(title_bar, |el, tb| el.child(tb))
             .child(tab_bar)
@@ -214,12 +376,14 @@ fn build_app_menu_from_state(
     mut menu: PopupMenu,
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
+    s: f32,
     active_theme: ThemeMode,
     active_preset: ThemePreset,
     show_title_bar: bool,
     soft_wrap: bool,
     line_numbers: bool,
     show_whitespace: bool,
+    spell_check: bool,
     can_preview: bool,
     is_preview: bool,
     is_pinned: bool,
@@ -234,6 +398,7 @@ fn build_app_menu_from_state(
     let ws_sys = workspace_entity;
 
     menu = menu
+        .min_w(px(230.0 * s))
         .item(PopupMenuItem::new("New Note").action(Box::new(NewNote)))
         .item(PopupMenuItem::new("Open File…").action(Box::new(OpenFile)))
         .item(
@@ -252,61 +417,70 @@ fn build_app_menu_from_state(
                 .action(Box::new(ToggleCommandPalette)),
         )
         .submenu("Go", window, cx, move |sub, _, _| {
-            sub.item(
-                PopupMenuItem::new("Notes & Open Files…")
-                    .action(Box::new(ToggleNotesPalette)),
-            )
-            .item(
-                PopupMenuItem::new("Recent Files…")
-                    .action(Box::new(ToggleRecentPalette)),
-            )
-            .item(
-                PopupMenuItem::new("Trash Bin…")
-                    .action(Box::new(ToggleBinPalette)),
-            )
+            sub.min_w(px(220.0 * s))
+                .item(
+                    PopupMenuItem::new("Notes & Open Files…")
+                        .action(Box::new(ToggleNotesPalette)),
+                )
+                .item(
+                    PopupMenuItem::new("Recent Files…")
+                        .action(Box::new(ToggleRecentPalette)),
+                )
+                .item(
+                    PopupMenuItem::new("Trash Bin…")
+                        .action(Box::new(ToggleBinPalette)),
+                )
         })
         .submenu("View", window, cx, move |sub, _, _| {
-            sub.item(
-                PopupMenuItem::new(if is_preview {
-                    "Raw Editor"
-                } else {
-                    "Markdown Preview"
-                })
-                .disabled(!can_preview)
-                .action(Box::new(TogglePreview)),
-            )
-            .separator()
-            .item(
-                PopupMenuItem::new("Title Bar")
-                    .checked(show_title_bar)
-                    .action(Box::new(ToggleTitleBar)),
-            )
-            .item(
-                PopupMenuItem::new("Soft Wrap")
-                    .checked(soft_wrap)
-                    .action(Box::new(ToggleSoftWrap)),
-            )
-            .item(
-                PopupMenuItem::new("Line Numbers")
-                    .checked(line_numbers)
-                    .action(Box::new(ToggleLineNumbers)),
-            )
-            .item(
-                PopupMenuItem::new("Show Invisibles")
-                    .checked(show_whitespace)
-                    .action(Box::new(ToggleWhitespace)),
-            )
-            .separator()
-            .item(PopupMenuItem::new("Zoom In").action(Box::new(ZoomIn)))
-            .item(PopupMenuItem::new("Zoom Out").action(Box::new(ZoomOut)))
-            .item(PopupMenuItem::new("Reset Editor Zoom").action(Box::new(ZoomReset)))
-            .separator()
-            .item(PopupMenuItem::new("Increase UI Size").action(Box::new(UiZoomIn)))
-            .item(PopupMenuItem::new("Decrease UI Size").action(Box::new(UiZoomOut)))
-            .item(PopupMenuItem::new("Reset UI Size").action(Box::new(UiZoomReset)))
+            sub.min_w(px(220.0 * s))
+                .check_side(Side::Right)
+                .item(
+                    PopupMenuItem::new(if is_preview {
+                        "Raw Editor"
+                    } else {
+                        "Markdown Preview"
+                    })
+                    .disabled(!can_preview)
+                    .action(Box::new(TogglePreview)),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new("Title Bar")
+                        .checked(show_title_bar)
+                        .action(Box::new(ToggleTitleBar)),
+                )
+                .item(
+                    PopupMenuItem::new("Soft Wrap")
+                        .checked(soft_wrap)
+                        .action(Box::new(ToggleSoftWrap)),
+                )
+                .item(
+                    PopupMenuItem::new("Line Numbers")
+                        .checked(line_numbers)
+                        .action(Box::new(ToggleLineNumbers)),
+                )
+                .item(
+                    PopupMenuItem::new("Show Invisibles")
+                        .checked(show_whitespace)
+                        .action(Box::new(ToggleWhitespace)),
+                )
+                .item(
+                    PopupMenuItem::new("Spell Check")
+                        .checked(spell_check)
+                        .action(Box::new(ToggleSpellCheck)),
+                )
+                .separator()
+                .item(PopupMenuItem::new("Zoom In").action(Box::new(ZoomIn)))
+                .item(PopupMenuItem::new("Zoom Out").action(Box::new(ZoomOut)))
+                .item(PopupMenuItem::new("Reset Editor Zoom").action(Box::new(ZoomReset)))
+                .separator()
+                .item(PopupMenuItem::new("Increase UI Size").action(Box::new(UiZoomIn)))
+                .item(PopupMenuItem::new("Decrease UI Size").action(Box::new(UiZoomOut)))
+                .item(PopupMenuItem::new("Reset UI Size").action(Box::new(UiZoomReset)))
         })
         .submenu("Note", window, cx, move |sub, _, _| {
             let mut m = sub
+                .min_w(px(200.0 * s))
                 .item(
                     PopupMenuItem::new("Rename & Tags…")
                         .disabled(!has_tab)
@@ -332,7 +506,9 @@ fn build_app_menu_from_state(
             let e3 = ws_od.clone();
             let e4 = ws_ol.clone();
             let e5 = ws_sys.clone();
-            sub.item(
+            sub.min_w(px(200.0 * s))
+                .check_side(Side::Right)
+                .item(
                     PopupMenuItem::new("Vercel Dark")
                         .checked(active_preset == ThemePreset::Vercel && active_theme == ThemeMode::Dark)
                         .on_click(move |_, window, cx| {
@@ -403,6 +579,12 @@ fn bind_actions<E: InteractiveElement>(el: E, cx: &mut Context<Workspace>) -> E 
                 this.close_tab(id, window, cx);
             }
         }))
+        .on_action(cx.listener(|this, _: &ReopenClosedTab, window, cx| {
+            this.reopen_closed_tab(window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &GoToLine, window, cx| {
+            this.open_palette(PaletteKind::GoToLine, window, cx);
+        }))
         .on_action(cx.listener(|this, _: &CloseOtherTabs, window, cx| {
             if let Some(id) = this.active_tab_id {
                 this.close_other_tabs_except(id, window, cx);
@@ -452,6 +634,9 @@ fn bind_actions<E: InteractiveElement>(el: E, cx: &mut Context<Workspace>) -> E 
         .on_action(cx.listener(|this, _: &ToggleWhitespace, window, cx| {
             this.apply_editor_setting("whitespace", window, cx);
         }))
+        .on_action(cx.listener(|this, _: &ToggleSpellCheck, window, cx| {
+            this.apply_editor_setting("spell_check", window, cx);
+        }))
         .on_action(cx.listener(|this, _: &ToggleTitleBar, window, cx| {
             this.apply_editor_setting("title_bar", window, cx);
         }))
@@ -468,7 +653,9 @@ fn bind_actions<E: InteractiveElement>(el: E, cx: &mut Context<Workspace>) -> E 
             }
         }))
         .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
-            if this.palette.is_some() {
+            if this.quit_confirm.is_some() {
+                this.cancel_quit_confirm(window, cx);
+            } else if this.palette.is_some() {
                 this.palette = None;
                 this.focus_active_editor(window, cx);
                 cx.notify();
@@ -477,9 +664,9 @@ fn bind_actions<E: InteractiveElement>(el: E, cx: &mut Context<Workspace>) -> E 
             }
         }))
         .on_action(cx.listener(|this, _: &Quit, window, cx| {
-            this.save_window_bounds(window);
-            this.flush_all_before_quit(cx);
-            cx.quit();
+            if this.request_quit(window, cx) {
+                cx.quit();
+            }
         }))
 }
 
@@ -499,12 +686,14 @@ fn render_logo_menu_button(
         .tooltip("Z Pad Menu")
         .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, window, cx| {
             let snapshot = entity_menu.read(cx);
+            let s = snapshot.ui_scale();
             let active_theme = snapshot.settings.theme;
             let active_preset = snapshot.settings.theme_preset;
             let show_title_bar = snapshot.settings.show_title_bar;
             let soft_wrap = snapshot.settings.soft_wrap;
             let line_numbers = snapshot.settings.line_numbers;
             let show_whitespace = snapshot.settings.show_whitespace;
+            let spell_check = snapshot.settings.spell_check;
             let active_tab = snapshot.active_tab();
             let can_preview = active_tab.is_some_and(|t| t.meta.can_preview());
             let is_preview = active_tab.is_some_and(|t| t.meta.view_mode == ViewMode::Preview);
@@ -516,12 +705,14 @@ fn render_logo_menu_button(
                 menu,
                 window,
                 cx,
+                s,
                 active_theme,
                 active_preset,
                 show_title_bar,
                 soft_wrap,
                 line_numbers,
                 show_whitespace,
+                spell_check,
                 can_preview,
                 is_preview,
                 is_pinned,
@@ -776,17 +967,27 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// Seamless tab strip. When `as_title_bar` is true (title bar hidden), hosts the Z logo
-    /// menu on the left, native window drag on the empty spacer, and window controls on the right.
+    /// Zed-inspired tab bar with single-pixel shared borders, fixed pinned tabs, horizontally
+    /// scrollable unpinned tabs, two icons only (internal note / external file), italic external
+    /// file names, hover-revealed close buttons, and separated right-side actions.
+    /// When `as_title_bar` is true (title bar hidden), hosts the Z logo menu on the left,
+    /// native window drag on the empty spacer, and window controls on the right.
     fn render_tab_bar(
         &self,
-        win_w: f32,
+        _win_w: f32,
         s: f32,
         as_title_bar: bool,
         tokens: ZedTokens,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum TabPos {
+            First,
+            Middle(Ordering),
+            Last,
+        }
+
         struct TabRow {
             id: TabId,
             title: String,
@@ -796,7 +997,6 @@ impl Workspace {
             conflict: bool,
             lossy: bool,
             is_file: bool,
-            lang: LanguageId,
         }
 
         let open_tabs: Vec<TabRow> = self
@@ -811,71 +1011,31 @@ impl Workspace {
                 conflict: t.conflict,
                 lossy: t.meta.decoded_lossy,
                 is_file: t.meta.is_file_backed(),
-                lang: t.meta.effective_language(),
             })
             .collect();
 
-        let tab_max_w = if win_w < 600.0 { 130.0 } else { 230.0 * s };
+        let tab_count = open_tabs.len();
+        let active_ix = open_tabs.iter().position(|t| t.active).unwrap_or(0);
+        let tab_max_w = 240.0 * s;
         let bar_h = if as_title_bar { 40.0 * s } else { 38.0 * s };
+        let btn_sz = 28.0 * s;
         let entity = cx.entity();
         let entity_menu = entity.clone();
         let entity_overflow = entity.clone();
-        let overflow_items: Vec<(TabId, String, bool)> = open_tabs
+        let overflow_items: Vec<(TabId, String, bool, bool, bool, bool)> = open_tabs
             .iter()
-            .map(|t| (t.id, t.title.clone(), t.active))
+            .map(|t| (t.id, t.title.clone(), t.active, t.is_file, t.pinned, t.is_dirty || t.conflict || t.lossy))
             .collect();
 
-        let mut bar = div()
-            .id("zpad-tab-bar")
-            .test_support()
-            .w_full()
-            .h(px(bar_h))
-            .flex_shrink_0()
-            .flex()
-            .items_stretch()
-            .bg(tokens.tab_bar_bg)
-            .overflow_hidden();
-
-        if as_title_bar {
-            bar = bar.child(
-                div()
-                    .flex_shrink_0()
-                    .h_full()
-                    .px(px(6.0 * s))
-                    .flex()
-                    .items_center()
-                    .border_r_1()
-                    .border_b_1()
-                    .border_color(tokens.border_variant)
-                    .child(render_logo_menu_button(
-                        entity_menu,
-                        30.0 * s,
-                        30.0 * s,
-                        17.5 * s,
-                        tokens,
-                    )),
-            );
-        }
-
-        // Scrollable/shrinking tab strip keeps Z menu, +, overflow, drag spacer, and window controls pinned
-        let mut tab_strip = div()
-            .id("tab-strip")
-            .flex_initial()
-            .min_w(px(0.0))
-            .h_full()
-            .flex()
-            .items_stretch()
-            .overflow_hidden();
-
-        for (ix, row) in open_tabs.into_iter().enumerate() {
+        let build_tab = |ix: usize, row: TabRow| -> gpui_kit::AnyElement {
             let id = row.id;
             let active = row.active;
             let pinned = row.pinned;
             let is_file = row.is_file;
             let title_for_drag = SharedString::from(row.title.clone());
-            let (icon_svg, icon_tint) = file_icon_spec(row.lang, row.is_file, tokens);
+            let icon_svg = icons::tab_icon(is_file);
             let icon_color = if active {
-                icon_tint
+                tokens.icon
             } else {
                 tokens.icon_muted
             };
@@ -888,69 +1048,189 @@ impl Workspace {
                 None
             };
 
+            let pos = if ix == 0 {
+                TabPos::First
+            } else if ix == tab_count - 1 {
+                TabPos::Last
+            } else {
+                TabPos::Middle(ix.cmp(&active_ix))
+            };
+
             let entity_select = entity.clone();
             let entity_close = entity.clone();
+            let entity_unpin = entity.clone();
             let entity_middle = entity.clone();
             let entity_drop = entity.clone();
             let entity_menu = entity.clone();
 
-            let right_border_color = if active {
-                tokens.border
+            let tab_bg = if active {
+                tokens.editor_bg
             } else {
-                tokens.border_variant
+                tokens.tab_inactive_bg
+            };
+            let tab_fg = if active {
+                tokens.text
+            } else {
+                tokens.text_muted
             };
 
-            let tab_el = div()
+            let end_btn_hover_bg: gpui_kit::Hsla = if tokens.is_dark {
+                rgba(0xffffff18).into()
+            } else {
+                rgba(0x00000012).into()
+            };
+
+            let pinned_end_slot = pinned.then(|| {
+                let pin_grp = SharedString::from(format!("tab-pin-{}", id.0.as_u128()));
+                div()
+                    .id(("tab-unpin", id.0.as_u128() as u64))
+                    .group(pin_grp.clone())
+                    .relative()
+                    .w(px(18.0 * s))
+                    .h(px(18.0 * s))
+                    .flex_shrink_0()
+                    .rounded(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_color(tokens.icon_muted)
+                    .hover(move |st| st.bg(end_btn_hover_bg).text_color(tokens.icon))
+                    .tooltip(|window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new("Unpin Tab").build(window, cx)
+                    })
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        cx.stop_propagation();
+                        entity_unpin.update(cx, |ws, cx| {
+                            ws.toggle_pin(id);
+                            cx.notify();
+                        });
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .group_hover(pin_grp.clone(), |st| st.opacity(0.0))
+                            .child(zed_icon(icons::PIN, 13.0 * s, tokens.icon_muted)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .opacity(0.0)
+                            .group_hover(pin_grp, |st| st.opacity(1.0))
+                            .child(zed_icon(icons::UNPIN, 14.0 * s, tokens.icon)),
+                    )
+                    .into_any_element()
+            });
+
+            let hover_close_overlay = (!pinned && self.hovered_tab == Some(id)).then(|| {
+                div()
+                    .id(("tab-x", id.0.as_u128() as u64))
+                    .absolute()
+                    .right(px(3.0 * s))
+                    .w(px(14.0 * s))
+                    .h(px(14.0 * s))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .opacity(0.55)
+                    .hover(|st| st.opacity(1.0))
+                    .tooltip(|window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new("Close Tab (Ctrl+W)")
+                            .build(window, cx)
+                    })
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        cx.stop_propagation();
+                        entity_close.update(cx, |ws, cx| {
+                            ws.close_tab(id, window, cx);
+                        });
+                    })
+                    .child(zed_icon(icons::CLOSE, 14.0 * s, tokens.icon))
+                    .into_any_element()
+            });
+
+            let entity_hover = entity.clone();
+
+            div()
                 .id(("tab-item", id.0.as_u128() as u64))
+                .relative()
                 .h_full()
+                .flex_shrink(0.0)
                 .max_w(px(tab_max_w))
-                .min_w(px(48.0))
-                .flex_shrink(1.0)
-                .pl(px(12.0 * s))
-                .pr(px(8.0 * s))
+                .overflow_hidden()
                 .flex()
                 .items_center()
-                .gap(px(7.0 * s))
                 .cursor_pointer()
-                .bg(if active {
-                    tokens.editor_bg
-                } else {
-                    tokens.tab_inactive_bg
-                })
-                .text_color(if active {
-                    tokens.text
-                } else {
-                    tokens.text_muted
-                })
-                .border_r_1()
-                .border_color(right_border_color)
-                .when(active && ix > 0, |el| {
-                    el.border_l_1().border_color(tokens.border)
+                .bg(tab_bg)
+                .text_color(tab_fg)
+                .border_color(tokens.border)
+                // Exact Zed TabPosition border ownership — zero double borders between adjacent tabs.
+                .map(|el| match pos {
+                    TabPos::First => {
+                        if active {
+                            el.pl_px().border_r_1().pb_px()
+                        } else {
+                            el.pl_px().pr_px().border_b_1()
+                        }
+                    }
+                    TabPos::Last => {
+                        if active {
+                            el.border_l_1().border_r_1().pb_px()
+                        } else {
+                            el.pl_px().border_b_1().border_r_1()
+                        }
+                    }
+                    TabPos::Middle(Ordering::Equal) => el.border_l_1().border_r_1().pb_px(),
+                    TabPos::Middle(Ordering::Less) => el.border_l_1().pr_px().border_b_1(),
+                    TabPos::Middle(Ordering::Greater) => el.border_r_1().pl_px().border_b_1(),
                 })
                 .when(!active, |el| {
-                    el.border_b_1()
-                        .border_color(tokens.border)
-                        .hover(move |s| {
-                            s.bg(tokens.element_hover).text_color(tokens.text)
-                        })
+                    el.hover(move |st| st.bg(tokens.element_hover).text_color(tokens.text))
+                })
+                .on_hover(move |hovered, _, cx| {
+                    entity_hover.update(cx, |ws, cx| {
+                        if *hovered {
+                            if ws.hovered_tab != Some(id) {
+                                ws.hovered_tab = Some(id);
+                                cx.notify();
+                            }
+                        } else if ws.hovered_tab == Some(id) {
+                            ws.hovered_tab = None;
+                            cx.notify();
+                        }
+                    });
                 })
                 .on_click(move |_, window, cx| {
                     entity_select.update(cx, |ws, cx| ws.select_tab(id, window, cx));
                 })
                 .on_mouse_down(MouseButton::Middle, move |_, window, cx| {
                     cx.stop_propagation();
-                    entity_middle.update(cx, |ws, cx| ws.close_tab(id, window, cx));
+                    if !pinned {
+                        entity_middle.update(cx, |ws, cx| ws.close_tab(id, window, cx));
+                    }
                 })
                 .on_drag(
                     TabDrag {
                         index: ix,
                         title: title_for_drag,
+                        is_file,
                         preset: self.settings.theme_preset,
                     },
                     |drag, _, _, cx| {
                         let title = drag.title.clone();
+                        let is_file = drag.is_file;
                         let preset = drag.preset;
-                        cx.new(|_| TabDragPreview { title, preset })
+                        cx.new(|_| TabDragPreview {
+                            title,
+                            is_file,
+                            preset,
+                        })
                     },
                 )
                 .drag_over::<TabDrag>(move |style, _, _, _| {
@@ -965,72 +1245,52 @@ impl Workspace {
                 })
                 .child(
                     div()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .child(zed_icon(
-                            if pinned { icons::PIN } else { icon_svg },
-                            if pinned { 12.5 * s } else { 15.0 * s },
-                            if pinned {
-                                tokens.text_muted
-                            } else {
-                                icon_color
-                            },
-                        )),
-                )
-                .child(
-                    div()
-                        .flex_1()
+                        .w_full()
                         .min_w(px(0.0))
-                        .truncate()
-                        .text_size(px(13.5 * s))
-                        .line_height(px(18.0 * s))
-                        .font_weight(if active {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .child(row.title),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
+                        .overflow_hidden()
+                        .h_full()
+                        // Both tab SVGs have ~3/16 built-in left margin, so 16*s left / 19*s right yields exact visual symmetry.
+                        .pl(px(16.0 * s))
+                        .pr(px(if pinned { 11.0 * s } else { 19.0 * s }))
                         .flex()
                         .items_center()
-                        .gap(px(3.0 * s))
+                        .gap(px(6.5 * s))
                         .when_some(dot_color, |el, c| {
-                            el.child(div().size(px(7.0 * s)).mr(px(2.0)).rounded_full().bg(c))
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .size(px(6.5 * s))
+                                    .rounded_full()
+                                    .bg(c),
+                            )
                         })
                         .child(
                             div()
-                                .id(("tab-x", id.0.as_u128() as u64))
-                                .w(px(22.0 * s))
-                                .h(px(22.0 * s))
-                                .rounded(px(4.0))
+                                .flex_shrink_0()
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .cursor_pointer()
-                                .hover(move |st| {
-                                    st.bg(tokens.ghost_hover).text_color(tokens.icon)
-                                })
-                                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    entity_close.update(cx, |ws, cx| {
-                                        ws.close_tab(id, window, cx);
-                                    });
-                                })
+                                .mt(px(1.0 * s))
                                 .child(zed_icon(
-                                    icons::CLOSE,
-                                    12.5 * s,
-                                    if active {
-                                        tokens.icon_muted
-                                    } else {
-                                        tokens.icon_muted.opacity(0.55)
-                                    },
+                                    icon_svg,
+                                    if is_file { 17.5 * s } else { 15.5 * s },
+                                    icon_color,
                                 )),
-                        ),
+                        )
+                        .child(
+                            div()
+                                .flex_initial()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .whitespace_nowrap()
+                                .text_size(rems(1.0))
+                                .line_height(px(22.0 * s))
+                                .font_weight(FontWeight::NORMAL)
+                                .child(row.title),
+                        )
+                        .when_some(pinned_end_slot, |el, end| el.child(end)),
                 )
+                .when_some(hover_close_overlay, |el, close_btn| el.child(close_btn))
                 .context_menu(move |mut menu, _, _| {
                     let e1 = entity_menu.clone();
                     let e2 = entity_menu.clone();
@@ -1061,28 +1321,26 @@ impl Workspace {
                                 }),
                         );
 
-                    if is_file {
-                        menu = menu
-                            .separator()
-                            .item(
-                                PopupMenuItem::new("Copy Path")
-                                    .on_click(move |_, _, cx| {
-                                        e3.update(cx, |ws, cx| {
-                                            ws.copy_tab_path(id, cx);
-                                            cx.notify();
-                                        });
-                                    }),
-                            )
-                            .item(
-                                PopupMenuItem::new("Reveal in Explorer")
-                                    .on_click(move |_, _, cx| {
-                                        e4.update(cx, |ws, cx| {
-                                            ws.reveal_tab_in_explorer(id);
-                                            cx.notify();
-                                        });
-                                    }),
-                            );
-                    }
+                    menu = menu
+                        .separator()
+                        .item(
+                            PopupMenuItem::new("Copy Path")
+                                .on_click(move |_, _, cx| {
+                                    e3.update(cx, |ws, cx| {
+                                        ws.copy_tab_path(id, cx);
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new("Reveal in Explorer")
+                                .on_click(move |_, _, cx| {
+                                    e4.update(cx, |ws, cx| {
+                                        ws.reveal_tab_in_explorer(id, cx);
+                                        cx.notify();
+                                    });
+                                }),
+                        );
 
                     menu = menu
                         .separator()
@@ -1121,52 +1379,160 @@ impl Workspace {
                         );
                     }
                     menu
-                });
+                })
+                .into_any_element()
+        };
 
-            tab_strip = tab_strip.child(tab_el);
+        let mut pinned_els = Vec::new();
+        let mut unpinned_els = Vec::new();
+        for (ix, row) in open_tabs.into_iter().enumerate() {
+            let is_pinned = row.pinned;
+            let el = build_tab(ix, row);
+            if is_pinned {
+                pinned_els.push(el);
+            } else {
+                unpinned_els.push(el);
+            }
         }
 
-        // Middle region: shrinking tabs + trailing empty spacer carrying bottom hairline
+        let is_scrolled = self.tab_bar_scroll.max_offset().x > px(2.0)
+            && self.tab_bar_scroll.offset().x < px(0.0);
+        let scroll_handle = self.tab_bar_scroll.clone();
+        let scroll_handle_wheel = self.tab_bar_scroll.clone();
+        let wheel_line_h = px(20.0 * s);
+
+        let mut bar = div()
+            .id("zpad-tab-bar")
+            .test_support()
+            .w_full()
+            .h(px(bar_h))
+            .flex_shrink_0()
+            .flex()
+            .items_stretch()
+            .bg(tokens.tab_bar_bg)
+            .overflow_hidden();
+
+        if as_title_bar {
+            bar = bar.child(
+                div()
+                    .flex_shrink_0()
+                    .h_full()
+                    .px(px(5.0 * s))
+                    .flex()
+                    .items_center()
+                    .border_r_1()
+                    .border_b_1()
+                    .border_color(tokens.border)
+                    .child(render_logo_menu_button(
+                        entity_menu,
+                        28.0 * s,
+                        28.0 * s,
+                        17.0 * s,
+                        tokens,
+                    )),
+            );
+        }
+
+        // Fixed pinned tabs on the left (outside the horizontal scroll area, matching Zed)
+        if !pinned_els.is_empty() {
+            bar = bar.child(
+                div()
+                    .id("pinned-tab-strip")
+                    .relative()
+                    .flex_shrink_0()
+                    .h_full()
+                    .flex()
+                    .items_stretch()
+                    .children(pinned_els)
+                    .when(is_scrolled, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .right_0()
+                                .bottom_0()
+                                .w(px(1.0))
+                                .bg(tokens.border),
+                        )
+                    }),
+            );
+        }
+
+        // Middle region: horizontally scrollable unpinned tabs over a full-width bottom hairline
         bar = bar.child(
             div()
+                .relative()
                 .flex_1()
                 .min_w(px(0.0))
                 .h_full()
-                .flex()
-                .items_stretch()
-                .overflow_hidden()
-                .child(tab_strip)
+                .overflow_x_hidden()
                 .child(
                     div()
-                        .id("tab-drag-space")
-                        .flex_1()
-                        .min_w(px(if as_title_bar { 24.0 } else { 12.0 }))
-                        .h_full()
-                        .when(as_title_bar, |el| {
-                            el.window_control_area(WindowControlArea::Drag)
-                        })
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
                         .border_b_1()
                         .border_color(tokens.border),
+                )
+                .child(
+                    div()
+                        .id("tab-strip")
+                        .relative()
+                        .w_full()
+                        .h_full()
+                        .flex()
+                        .items_stretch()
+                        .overflow_x_scroll()
+                        .track_scroll(&scroll_handle)
+                        .on_scroll(move |ev, _, cx| {
+                            let max_x = scroll_handle_wheel.max_offset().x;
+                            if max_x <= px(0.0) {
+                                return;
+                            }
+                            let delta = ev.delta.pixel_delta(wheel_line_h);
+                            let dx = if delta.x.abs() >= delta.y.abs() {
+                                delta.x
+                            } else {
+                                delta.y
+                            };
+                            let cur = scroll_handle_wheel.offset();
+                            let next_x = (cur.x + dx).max(-max_x).min(px(0.0));
+                            scroll_handle_wheel.set_offset(point(next_x, cur.y));
+                            cx.stop_propagation();
+                        })
+                        .children(unpinned_els)
+                        .child(
+                            div()
+                                .id("tab-drag-space")
+                                .flex_1()
+                                .min_w(px(if as_title_bar { 24.0 } else { 12.0 }))
+                                .h_full()
+                                .when(as_title_bar, |el| {
+                                    el.window_control_area(WindowControlArea::Drag)
+                                }),
+                        ),
                 ),
         );
 
-        // Right-aligned tab bar actions (`+` and overflow list)
+        // Right-aligned tab bar actions (`+` and overflow list) with Zed's vertical divider
         bar = bar.child(
             div()
                 .flex_shrink_0()
                 .h_full()
-                .px(px(6.0 * s))
+                .px(px(5.0 * s))
                 .flex()
                 .items_center()
                 .gap(px(2.0 * s))
                 .border_b_1()
+                .border_l_1()
                 .border_color(tokens.border)
                 .child(
                     icon_btn(
                         "tab-new",
                         icons::PLUS,
-                        15.0 * s,
-                        26.0 * s,
+                        14.5 * s,
+                        btn_sz,
                         false,
                         false,
                         tokens,
@@ -1181,16 +1547,36 @@ impl Workspace {
                     Button::new("tab-overflow")
                         .ghost()
                         .small()
-                        .w(px(26.0 * s))
-                        .h(px(26.0 * s))
+                        .w(px(btn_sz))
+                        .h(px(btn_sz))
                         .icon(zed_icon(icons::CHEVRON_DOWN, 13.0 * s, tokens.icon_muted))
                         .tooltip("Open Tabs")
                         .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
-                            for (tid, title, is_active) in &overflow_items {
+                            menu = menu.min_w(px(230.0 * s)).check_side(Side::Right);
+                            for (tid, title, is_active, is_file, is_pinned, is_dirty) in
+                                &overflow_items
+                            {
                                 let tid = *tid;
                                 let e = entity_overflow.clone();
+                                let mut label = title.clone();
+                                if *is_dirty {
+                                    label = format!("• {label}");
+                                }
+                                if *is_pinned {
+                                    label = format!("{label}  ·  Pinned");
+                                }
+                                let ic = zed_icon(
+                                    icons::tab_icon(*is_file),
+                                    15.0 * s,
+                                    if *is_active {
+                                        tokens.icon
+                                    } else {
+                                        tokens.icon_muted
+                                    },
+                                );
                                 menu = menu.item(
-                                    PopupMenuItem::new(title.clone())
+                                    PopupMenuItem::new(label)
+                                        .icon(ic)
                                         .checked(*is_active)
                                         .on_click(move |_, window, cx| {
                                             e.update(cx, |ws, cx| ws.select_tab(tid, window, cx));
@@ -1210,6 +1596,7 @@ impl Workspace {
                     .flex()
                     .items_stretch()
                     .border_b_1()
+                    .border_l_1()
                     .border_color(tokens.border)
                     .child(render_window_controls(
                         window.is_maximized(),
@@ -1253,7 +1640,6 @@ impl Workspace {
             .and_then(|n| n.to_str())
             .map(str::to_string);
 
-        let (file_svg, file_tint) = file_icon_spec(lang, is_file, tokens);
         let active_heading = if !compact && lang == LanguageId::Markdown {
             let state = tab.editor.read(cx);
             let cursor_line = state.cursor_position().line as usize;
@@ -1265,9 +1651,53 @@ impl Workspace {
         let entity_menu = cx.entity();
         let tab_id = tab.meta.id;
         let is_pinned = tab.meta.pinned;
+        let soft_wrap = self.settings.soft_wrap;
+        let line_numbers = self.settings.line_numbers;
+        let show_whitespace = self.settings.show_whitespace;
+        let spell_check = self.settings.spell_check;
+        let mono_font = SharedString::from(self.settings.mono_font_family.clone());
 
+        // Larger toolbar icons (17px) inside 28px buttons without changing the 34px toolbar height.
         let tb_btn = 28.0 * s;
-        let tb_ic = 15.5 * s;
+        let tb_ic = 17.0 * s;
+        let tb_icon_btn = |id: &'static str,
+                           svg: &'static [u8],
+                           size_px: f32,
+                           active: bool,
+                           wash_when_active: bool,
+                           tooltip: &'static str| {
+            let icon_color = if active {
+                tokens.icon_accent
+            } else {
+                tokens.icon
+            };
+            let hover_bg = tokens.ghost_hover;
+            let active_bg = tokens.accent_wash;
+            div()
+                .id(id)
+                .w(px(tb_btn))
+                .h(px(tb_btn))
+                .flex_shrink_0()
+                .rounded(px(5.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .when(active && wash_when_active, |el| el.bg(active_bg))
+                .hover(move |st| st.bg(hover_bg))
+                .tooltip(move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(tooltip).build(window, cx)
+                })
+                .child(zed_icon(svg, size_px, icon_color))
+        };
+        let tb_divider = || {
+            div()
+                .flex_shrink_0()
+                .w(px(1.0))
+                .h(px(15.0 * s))
+                .mx(px(4.0 * s))
+                .bg(tokens.border)
+        };
 
         Some(
             div()
@@ -1289,8 +1719,8 @@ impl Workspace {
                         .min_w(px(0.0))
                         .flex()
                         .items_center()
-                        .gap(px(6.0 * s))
-                        .child(zed_icon(file_svg, 15.0 * s, file_tint))
+                        .gap(px(4.0 * s))
+                        .font_family(mono_font)
                         .when_some(
                             if compact {
                                 None
@@ -1304,7 +1734,7 @@ impl Workspace {
                                         .px(px(4.0))
                                         .rounded(px(4.0))
                                         .cursor_pointer()
-                                        .text_size(px(13.0 * s))
+                                        .text_size(px(12.5 * s))
                                         .text_color(tokens.text_muted)
                                         .hover(move |st| {
                                             st.bg(tokens.ghost_hover).text_color(tokens.text)
@@ -1314,7 +1744,13 @@ impl Workspace {
                                         }))
                                         .child(seg),
                                 )
-                                .child(zed_icon(icons::CHEVRON_RIGHT, 12.0 * s, tokens.text_placeholder))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(12.5 * s))
+                                        .text_color(tokens.text_placeholder)
+                                        .child("›"),
+                                )
                             },
                         )
                         .child(
@@ -1326,7 +1762,7 @@ impl Workspace {
                                 .rounded(px(4.0))
                                 .truncate()
                                 .cursor_pointer()
-                                .text_size(px(13.0 * s))
+                                .text_size(px(12.5 * s))
                                 .text_color(tokens.text)
                                 .hover(move |st| st.bg(tokens.ghost_hover))
                                 .tooltip(|window, cx| {
@@ -1341,15 +1777,21 @@ impl Workspace {
                                 .child(title),
                         )
                         .when_some(active_heading, |el, h| {
-                            el.child(zed_icon(icons::CHEVRON_RIGHT, 12.0 * s, tokens.text_placeholder))
-                                .child(
-                                    div()
-                                        .min_w(px(0.0))
-                                        .truncate()
-                                        .text_size(px(13.0 * s))
-                                        .text_color(tokens.text_accent)
-                                        .child(h),
-                                )
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(12.5 * s))
+                                    .text_color(tokens.text_placeholder)
+                                    .child("›"),
+                            )
+                            .child(
+                                div()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_size(px(12.5 * s))
+                                    .text_color(tokens.text_muted)
+                                    .child(h),
+                            )
                         })
                         .when(!compact && !tags.is_empty(), |el| {
                             el.child(
@@ -1365,7 +1807,7 @@ impl Workspace {
                                             .py(px(1.5))
                                             .rounded(px(4.0))
                                             .bg(tokens.element_hover)
-                                            .text_size(px(11.5 * s))
+                                            .text_size(px(11.0 * s))
                                             .text_color(tokens.text_muted)
                                             .child(format!("#{tag}"))
                                     })),
@@ -1407,21 +1849,19 @@ impl Workspace {
                         .flex_shrink_0()
                         .flex()
                         .items_center()
-                        .gap(px(3.0 * s))
+                        .gap(px(2.0 * s))
                         .when(can_preview, |el| {
                             el.child(
-                                icon_btn(
+                                tb_icon_btn(
                                     "vm-preview",
                                     if is_preview {
-                                        icons::FILE_CODE
+                                        icons::EYE_OFF
                                     } else {
                                         icons::EYE
                                     },
                                     tb_ic,
-                                    tb_btn,
                                     is_preview,
                                     true,
-                                    tokens,
                                     if is_preview {
                                         "Show Source (Ctrl+M)"
                                     } else {
@@ -1433,16 +1873,15 @@ impl Workspace {
                                 }))
                                 .test_support(),
                             )
+                            .when(!compact, |el| el.child(tb_divider()))
                         })
                         .child(
-                            icon_btn(
+                            tb_icon_btn(
                                 "tb-find",
                                 icons::SEARCH,
                                 tb_ic,
-                                tb_btn,
                                 self.find_open,
                                 false,
-                                tokens,
                                 "Find in File (Ctrl+F)",
                             )
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -1456,14 +1895,12 @@ impl Workspace {
                         )
                         .when(!compact, |el| {
                             el.child(
-                                icon_btn(
+                                tb_icon_btn(
                                     "tb-wrap",
                                     icons::WRAP_TEXT,
                                     tb_ic,
-                                    tb_btn,
-                                    self.settings.soft_wrap,
+                                    soft_wrap,
                                     false,
-                                    tokens,
                                     "Toggle Soft Wrap",
                                 )
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -1472,18 +1909,47 @@ impl Workspace {
                                 .test_support(),
                             )
                             .child(
-                                icon_btn(
+                                tb_icon_btn(
                                     "tb-lines",
                                     icons::HASH,
-                                    14.5 * s,
-                                    tb_btn,
-                                    self.settings.line_numbers,
+                                    16.5 * s,
+                                    line_numbers,
                                     false,
-                                    tokens,
                                     "Toggle Line Numbers",
                                 )
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.apply_editor_setting("numbers", window, cx);
+                                }))
+                                .test_support(),
+                            )
+                            .child(tb_divider())
+                            .child(
+                                tb_icon_btn(
+                                    "tb-copy-path",
+                                    icons::COPY,
+                                    tb_ic,
+                                    false,
+                                    false,
+                                    "Copy Path",
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.copy_tab_path(tab_id, cx);
+                                    cx.notify();
+                                }))
+                                .test_support(),
+                            )
+                            .child(
+                                tb_icon_btn(
+                                    "tb-reveal",
+                                    icons::FOLDER_OPEN,
+                                    tb_ic,
+                                    false,
+                                    false,
+                                    "Reveal in Explorer",
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.reveal_tab_in_explorer(tab_id, cx);
+                                    cx.notify();
                                 }))
                                 .test_support(),
                             )
@@ -1494,8 +1960,8 @@ impl Workspace {
                                 .small()
                                 .w(px(tb_btn))
                                 .h(px(tb_btn))
-                                .icon(zed_icon(icons::MORE, tb_ic, tokens.icon_muted))
-                                .tooltip("Item Actions")
+                                .icon(zed_icon(icons::FILTER, tb_ic, tokens.icon))
+                                .tooltip("Editor Controls")
                                 .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
                                     let e1 = entity_menu.clone();
                                     let e2 = entity_menu.clone();
@@ -1503,6 +1969,29 @@ impl Workspace {
                                     let e4 = entity_menu.clone();
                                     let e5 = entity_menu.clone();
                                     menu = menu
+                                        .min_w(px(210.0 * s))
+                                        .check_side(Side::Right)
+                                        .item(
+                                            PopupMenuItem::new("Soft Wrap")
+                                                .checked(soft_wrap)
+                                                .action(Box::new(ToggleSoftWrap)),
+                                        )
+                                        .item(
+                                            PopupMenuItem::new("Line Numbers")
+                                                .checked(line_numbers)
+                                                .action(Box::new(ToggleLineNumbers)),
+                                        )
+                                        .item(
+                                            PopupMenuItem::new("Show Invisibles")
+                                                .checked(show_whitespace)
+                                                .action(Box::new(ToggleWhitespace)),
+                                        )
+                                        .item(
+                                            PopupMenuItem::new("Spell Check")
+                                                .checked(spell_check)
+                                                .action(Box::new(ToggleSpellCheck)),
+                                        )
+                                        .separator()
                                         .item(
                                             PopupMenuItem::new("Rename & Tags…")
                                                 .on_click(move |_, window, cx| {
@@ -1514,7 +2003,29 @@ impl Workspace {
                                                         );
                                                     });
                                                 }),
-                                        )
+                                        );
+                                    if compact {
+                                        menu = menu
+                                            .item(
+                                                PopupMenuItem::new("Copy Path")
+                                                    .on_click(move |_, _, cx| {
+                                                        e3.update(cx, |ws, cx| {
+                                                            ws.copy_tab_path(tab_id, cx);
+                                                            cx.notify();
+                                                        });
+                                                    }),
+                                            )
+                                            .item(
+                                                PopupMenuItem::new("Reveal in Explorer")
+                                                    .on_click(move |_, _, cx| {
+                                                        e4.update(cx, |ws, cx| {
+                                                            ws.reveal_tab_in_explorer(tab_id, cx);
+                                                            cx.notify();
+                                                        });
+                                                    }),
+                                            );
+                                    }
+                                    menu = menu
                                         .item(
                                             PopupMenuItem::new(if is_pinned {
                                                 "Unpin Tab"
@@ -1536,28 +2047,7 @@ impl Workspace {
                                             PopupMenuItem::new("Save As…")
                                                 .action(Box::new(SaveFileAs)),
                                         );
-                                    if is_file {
-                                        menu = menu
-                                            .separator()
-                                            .item(
-                                                PopupMenuItem::new("Copy Path")
-                                                    .on_click(move |_, _, cx| {
-                                                        e3.update(cx, |ws, cx| {
-                                                            ws.copy_tab_path(tab_id, cx);
-                                                            cx.notify();
-                                                        });
-                                                    }),
-                                            )
-                                            .item(
-                                                PopupMenuItem::new("Reveal in Explorer")
-                                                    .on_click(move |_, _, cx| {
-                                                        e4.update(cx, |ws, cx| {
-                                                            ws.reveal_tab_in_explorer(tab_id);
-                                                            cx.notify();
-                                                        });
-                                                    }),
-                                            );
-                                    } else {
+                                    if !is_file {
                                         menu = menu.separator().item(
                                             PopupMenuItem::new("Move to Trash Bin")
                                                 .danger()
@@ -2123,70 +2613,216 @@ impl Workspace {
         if tab.meta.view_mode == ViewMode::Preview && tab.meta.can_preview() {
             let tab_id = tab.meta.id;
             let markdown = tab.editor.read(cx).value();
+            let base_dir = tab
+                .meta
+                .file_path
+                .as_deref()
+                .and_then(|p| p.parent())
+                .map(Path::to_path_buf);
             let entity = cx.entity();
-            let horizontal_pad = if win_w > 980.0 {
-                ((win_w - 760.0) * 0.5).max(40.0)
+            let copy_entity = entity.clone();
+
+            let s = self.ui_scale();
+            // Scale directly with `ui_scale` (`~1.158` at default 22px UI) so body prose and
+            // code blocks read comfortably alongside the 18.5px editor font.
+            let u = s;
+            let rem_root = 16.0 * s;
+            let body_size = 18.0 * u;
+            let max_measure = 684.0 * u;
+            let horizontal_pad = if win_w > max_measure + 80.0 * u {
+                ((win_w - max_measure) * 0.5).max(40.0 * u)
             } else if win_w > 640.0 {
-                36.0
+                36.0 * u
             } else {
-                20.0
+                20.0 * u
             };
 
+            let palette = PreviewPalette::for_theme(
+                self.settings.theme_preset,
+                tokens,
+                cx.theme().selection,
+            );
+            let ui_font =
+                SharedString::from(crate::normalize_ui_font(&self.settings.ui_font_family));
+            let mono_font = SharedString::from(self.settings.mono_font_family.clone());
+
+            // Symmetric padding — corner language/copy actions float without reserving a top row.
             let mut code_block = StyleRefinement::default()
-                .bg(tokens.code_block_bg)
+                .bg(palette.code_bg)
                 .border_1()
-                .border_color(tokens.border_variant)
-                .rounded(px(6.0))
-                .px(px(14.0))
-                .py(px(12.0));
+                .border_color(palette.border)
+                .rounded(px(8.0))
+                .px(px(16.0 * u))
+                .py(px(14.0 * u))
+                .font_family(mono_font.clone())
+                .text_size(px(14.0 * u))
+                .line_height(relative(1.6));
             code_block.overflow.x = Some(gpui_kit::Overflow::Scroll);
+            code_block.text.white_space = Some(WhiteSpace::Nowrap);
+
+            let inline_code_style = StyleRefinement::default()
+                .bg(palette.inline_code_bg)
+                .border_1()
+                .border_color(palette.border)
+                .rounded(px(6.0))
+                .px(px(5.0 * u))
+                .py(px(1.0 * u))
+                .font_family(mono_font.clone())
+                .font_weight(FontWeight::MEDIUM)
+                .text_size(px(14.5 * u))
+                .text_color(palette.text);
+
+            let list_style = StyleRefinement::default().text_color(palette.marker);
+
+            let blockquote_style = StyleRefinement::default()
+                .border_l_2()
+                .border_color(palette.border)
+                .pl(px(18.0 * u))
+                .py(px(2.0 * u))
+                .text_color(palette.muted);
 
             let mut table = StyleRefinement::default()
                 .border_1()
-                .border_color(tokens.border_variant)
-                .rounded(px(4.0));
+                .border_color(palette.border)
+                .rounded(px(8.0));
             table.overflow.x = Some(gpui_kit::Overflow::Scroll);
 
             let table_head = StyleRefinement::default()
-                .bg(tokens.elevated_surface_bg)
-                .text_color(tokens.text_muted);
+                .bg(palette.table_head_bg)
+                .text_color(palette.text)
+                .font_weight(FontWeight::MEDIUM);
 
-            let tv_style = TextViewStyle {
-                paragraph_gap: rems(0.75),
-                heading_base_font_size: px(14.0),
-                heading_font_size: Some(Arc::new(|level, _| match level {
-                    1 => px(26.0),
-                    2 => px(20.0),
-                    3 => px(16.0),
-                    4 => px(14.5),
-                    5 => px(13.5),
-                    _ => px(12.5),
-                })),
-                highlight_theme: cx.theme().highlight_theme.clone(),
-                code_block,
-                table,
-                table_head,
-                table_cell: StyleRefinement::default(),
-                inline_code: HighlightStyle {
-                    background_color: Some(tokens.inline_code_bg),
-                    color: Some(tokens.text),
+            let table_cell = StyleRefinement::default()
+                .px(px(18.0 * u))
+                .py(px(12.0 * u))
+                .text_size(px(15.5 * u))
+                .line_height(relative(1.45));
+
+            let tv_style = TextViewStyle::default()
+                .with_foreground(palette.text)
+                .with_muted_foreground(palette.muted)
+                .with_link(palette.link)
+                .with_link_hover(palette.link_hover)
+                .with_selection(palette.selection)
+                .with_code_background(palette.code_bg)
+                .with_border(palette.border)
+                .with_paragraph_gap(rems((22.0 * u) / rem_root))
+                .with_strong(HighlightStyle {
+                    font_weight: Some(FontWeight::MEDIUM),
                     ..Default::default()
-                },
-                is_dark: tokens.is_dark,
-            };
+                })
+                .with_heading(move |level| {
+                    let (size, leading, weight, pb) = match level {
+                        1 => (38.0 * u, 1.15, FontWeight::MEDIUM, 16.0 * u),
+                        2 => (27.0 * u, 1.18, FontWeight::NORMAL, 12.0 * u),
+                        3 => (22.5 * u, 1.22, FontWeight::NORMAL, 10.0 * u),
+                        4 => (19.0 * u, 1.3, FontWeight::MEDIUM, 8.0 * u),
+                        5 => (16.5 * u, 1.4, FontWeight::MEDIUM, 6.0 * u),
+                        _ => (14.5 * u, 1.4, FontWeight::MEDIUM, 6.0 * u),
+                    };
+                    StyleRefinement::default()
+                        .text_size(px(size))
+                        .line_height(relative(leading))
+                        .font_weight(weight)
+                        .pb(px(pb))
+                })
+                .with_code_block(code_block)
+                .with_inline_code(HighlightStyle {
+                    background_color: Some(palette.inline_code_bg),
+                    color: Some(palette.text),
+                    ..Default::default()
+                })
+                .with_inline_code_style(inline_code_style)
+                .with_list_style(list_style)
+                .with_blockquote_style(blockquote_style)
+                .with_table(table)
+                .with_table_head(table_head)
+                .with_table_cell(table_cell)
+                .with_table_row_hover(palette.table_hover)
+                .with_dark(palette.is_dark);
 
+            let action_ui_font = ui_font.clone();
             return div()
                 .id(("md-preview", tab_id.0.as_u128() as u64))
                 .size_full()
-                .bg(tokens.editor_bg)
+                .bg(palette.canvas_bg)
                 .child(
                     TextView::markdown(("md-view", tab_id.0.as_u128() as u64), markdown)
                         .size_full()
+                        .font_family(ui_font)
+                        .text_size(px(body_size))
+                        .line_height(relative(1.58))
+                        .text_color(palette.text)
                         .selectable(true)
                         .scrollable(true)
                         .style(tv_style)
                         .px(px(horizontal_pad))
-                        .py(px(28.0))
+                        .pt(px(36.0 * u))
+                        .pb(px(64.0 * u))
+                        .image_source(move |uri| resolve_markdown_image(base_dir.as_deref(), uri))
+                        .code_block_actions(move |block: &CodeBlock, _window, _cx| {
+                            let lang = block.lang().filter(|l| !l.is_empty());
+                            let code = block.code();
+                            let action_entity = copy_entity.clone();
+                            let label_font = action_ui_font.clone();
+                            let grp = SharedString::from("code-actions");
+                            div()
+                                .id("code-actions")
+                                .group(grp.clone())
+                                .relative()
+                                .min_w(px(28.0 * u))
+                                .h(px(26.0 * u))
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .when_some(lang, |this, label| {
+                                    this.child(
+                                        div()
+                                            .px(px(6.0 * u))
+                                            .font_family(label_font)
+                                            .text_size(px(11.5 * u))
+                                            .line_height(relative(1.2))
+                                            .text_color(palette.muted)
+                                            .opacity(0.65)
+                                            .group_hover(grp.clone(), |st| st.opacity(0.0))
+                                            .child(label),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id("copy-code")
+                                        .absolute()
+                                        .right_0()
+                                        .top_0()
+                                        .size(px(26.0 * u))
+                                        .rounded(px(6.0))
+                                        .border_1()
+                                        .border_color(palette.border)
+                                        .bg(palette.code_bg)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .opacity(0.0)
+                                        .group_hover(grp, |st| st.opacity(1.0))
+                                        .hover(move |st| st.bg(palette.action_hover))
+                                        .on_click(move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                code.to_string(),
+                                            ));
+                                            action_entity.update(cx, |ws, cx| {
+                                                ws.flash("Copied code block");
+                                                cx.notify();
+                                            });
+                                        })
+                                        .child(zed_icon(
+                                            icons::COPY,
+                                            13.0 * u,
+                                            palette.muted,
+                                        )),
+                                )
+                        })
                         .on_task_toggle(move |ev, window, cx| {
                             let marker = ev.marker_range();
                             let checked = ev.checked();
@@ -2204,10 +2840,20 @@ impl Workspace {
             .with_active_line_number_color(tokens.active_line_number)
             .with_line_number_font_size(px((self.settings.font_size - 1.0).max(10.0)));
 
+        let active_id = tab.meta.id;
         div()
             .size_full()
             .bg(tokens.editor_bg)
             .pt(px(4.0))
+            .capture_action(cx.listener(move |_this, _: &LearnSpelling, window, cx| {
+                let weak = cx.entity().downgrade();
+                window.defer(cx, move |_, cx| {
+                    let _ = weak.update(cx, |ws, cx| {
+                        ws.refresh_tab_spell_check(active_id, cx);
+                        cx.notify();
+                    });
+                });
+            }))
             .child(
                 Editor::new(&tab.editor)
                     .gutter_style(gutter)
@@ -2222,10 +2868,9 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// Redesigned VS Code / Zed hybrid StatusBar:
-    /// Comfortable `30px * s` height, crisp `12.5px * s` labels, `14–15px * s` icons.
-    /// Left: Workspace actions (Notes, Trash Bin, Commands) + save state + flash text.
-    /// Right: Zoom badge (if modified), `Ln X, Col Y`, words, encoding, EOL, mode, wrap, `{icon} Language`, `{icon} Theme`.
+    /// Minimal VS Code / Zed hybrid StatusBar (`28px * s`).
+    /// Left: optional warning/dirty text (`Conflict` / `Read-only` / `Modified`, no dot) and transient flash messages.
+    /// Right: zoom badges (when off default), `Ln X, Col Y`, word count, and language picker.
     fn render_status_bar(
         &self,
         win_w: f32,
@@ -2235,19 +2880,13 @@ impl Workspace {
     ) -> gpui_kit::AnyElement {
         let compact = win_w < 700.0;
         let show_words = win_w >= 820.0;
-        let show_wrap = win_w >= 920.0;
 
         let (
             cursor_text,
             words_text,
-            mode_label,
-            can_preview,
             lang_id,
             lang_label,
-            enc_label,
-            eol_label,
             is_lossy,
-            is_file,
             is_dirty,
             conflict,
         ) = if let Some(tab) = self.active_tab() {
@@ -2264,17 +2903,9 @@ impl Workspace {
             (
                 format!("Ln {}, Col {}", pos.line + 1, pos.character + 1),
                 words_text,
-                tab.meta.view_mode.label(),
-                tab.meta.can_preview(),
                 lang,
                 lang.display_name(),
-                tab.meta
-                    .file_encoding
-                    .unwrap_or(FileEncoding::Utf8)
-                    .display_label(),
-                tab.meta.file_eol.unwrap_or(FileEol::Lf).display_label(),
                 tab.meta.decoded_lossy,
-                tab.meta.is_file_backed(),
                 tab.meta.is_dirty,
                 tab.conflict,
             )
@@ -2282,29 +2913,22 @@ impl Workspace {
             (
                 "Ln 1, Col 1".to_string(),
                 "0 words".to_string(),
-                "Raw",
-                false,
                 LanguageId::PlainText,
                 "Plain Text",
-                "UTF-8",
-                "LF",
-                false,
                 false,
                 false,
                 false,
             )
         };
 
-        let (dot_color, status_text, status_color) = if conflict {
-            (tokens.error, "Conflict", tokens.error)
+        let status_badge = if conflict {
+            Some(("Conflict", tokens.error))
         } else if is_lossy {
-            (tokens.warning, "Read-only", tokens.warning)
+            Some(("Read-only", tokens.warning))
         } else if is_dirty {
-            (tokens.modified, "Modified", tokens.modified)
-        } else if is_file {
-            (tokens.created, "Saved", tokens.text_muted)
+            Some(("Modified", tokens.modified))
         } else {
-            (tokens.text_placeholder, "Local", tokens.text_muted)
+            None
         };
 
         let status_msg = self.status_flash.clone().unwrap_or_default();
@@ -2360,28 +2984,22 @@ impl Workspace {
                     .min_w(px(0.0))
                     .flex()
                     .items_center()
-                    .gap(px(4.0 * s))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0 * s))
-                            .px(px(2.0 * s))
-                            .child(div().size(px(7.0 * s)).rounded_full().bg(dot_color))
-                            .child(
-                                div()
-                                    .text_size(px(text_sz))
-                                    .line_height(px(16.0 * s))
-                                    .text_color(status_color)
-                                    .child(status_text),
-                            ),
-                    )
+                    .gap(px(10.0 * s))
+                    .when_some(status_badge, |el, (label, color)| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(2.0 * s))
+                                .text_size(px(text_sz))
+                                .line_height(px(16.0 * s))
+                                .text_color(color)
+                                .child(label),
+                        )
+                    })
                     .when(!status_msg.is_empty(), |el| {
                         el.child(
                             div()
                                 .min_w(px(0.0))
-                                .ml(px(8.0 * s))
                                 .truncate()
                                 .text_size(px(text_sz))
                                 .line_height(px(16.0 * s))
@@ -2434,17 +3052,15 @@ impl Workspace {
                         )
                     })
                     .child(
-                        div()
-                            .id("sb-cursor")
-                            .h(px(item_h))
-                            .px(px(7.0 * s))
-                            .rounded(px(4.0))
-                            .flex()
-                            .items_center()
-                            .text_size(px(text_sz))
-                            .line_height(px(16.0 * s))
-                            .text_color(tokens.text_muted)
-                            .child(cursor_text),
+                        sb_item("sb-cursor", cursor_text, tokens.text_muted)
+                            .tooltip(|window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new("Go to Line (Ctrl+G)")
+                                    .build(window, cx)
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_palette(PaletteKind::GoToLine, window, cx);
+                            }))
+                            .test_support(),
                     )
                     .when(show_words, |el| {
                         el.child(
@@ -2457,77 +3073,6 @@ impl Workspace {
                         )
                     })
                     .when(!compact, |el| el.child(sep()))
-                    .when(is_file && !is_lossy, |el| {
-                        el.child(
-                            sb_item("sb-enc", enc_label.to_string(), tokens.text_muted)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_palette(PaletteKind::Encodings, window, cx);
-                                }))
-                                .test_support(),
-                        )
-                        .child(
-                            sb_item("sb-eol", eol_label.to_string(), tokens.text_muted)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_palette(PaletteKind::Eols, window, cx);
-                                }))
-                                .test_support(),
-                        )
-                    })
-                    .when(can_preview, |el| {
-                        el.child(
-                            div()
-                                .id("sb-mode")
-                                .test_support()
-                                .h(px(item_h))
-                                .px(px(7.0 * s))
-                                .rounded(px(4.0))
-                                .flex()
-                                .items_center()
-                                .gap(px(5.0 * s))
-                                .cursor_pointer()
-                                .text_size(px(text_sz))
-                                .text_color(if mode_label == "Preview" {
-                                    tokens.text_accent
-                                } else {
-                                    tokens.text_muted
-                                })
-                                .hover(move |st| st.bg(tokens.ghost_hover).text_color(tokens.text))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.toggle_preview(window, cx);
-                                }))
-                                .child(zed_icon(
-                                    if mode_label == "Preview" {
-                                        icons::EYE
-                                    } else {
-                                        icons::FILE_CODE
-                                    },
-                                    13.0 * s,
-                                    if mode_label == "Preview" {
-                                        tokens.icon_accent
-                                    } else {
-                                        tokens.icon_muted
-                                    },
-                                ))
-                                .child(mode_label),
-                        )
-                    })
-                    .when(show_wrap, |el| {
-                        el.child(
-                            sb_item(
-                                "sb-wrap",
-                                if self.settings.soft_wrap {
-                                    "Wrap".to_string()
-                                } else {
-                                    "No wrap".to_string()
-                                },
-                                tokens.text_muted,
-                            )
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.apply_editor_setting("wrap", window, cx);
-                            }))
-                            .test_support(),
-                        )
-                    })
                     .child(
                         div()
                             .id("sb-lang")
@@ -2552,6 +3097,145 @@ impl Workspace {
             .into_any_element()
     }
 
+    fn render_quit_confirm_overlay(
+        &self,
+        s: f32,
+        tokens: ZedTokens,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui_kit::AnyElement> {
+        let confirm = self.quit_confirm.as_ref()?;
+        let issue_count = confirm.issues.len();
+        let heading = if issue_count == 1 {
+            "1 file could not be saved safely"
+        } else {
+            "Some files could not be saved safely"
+        };
+
+        let mut list = div()
+            .id("quit-confirm-list")
+            .max_h(px(220.0 * s))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(6.0 * s));
+
+        for (ix, issue) in confirm.issues.iter().enumerate() {
+            list = list.child(
+                div()
+                    .id(("quit-issue", ix))
+                    .px(px(10.0 * s))
+                    .py(px(7.0 * s))
+                    .rounded(px(5.0))
+                    .bg(tokens.error_bg)
+                    .border_1()
+                    .border_color(tokens.error_border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0 * s))
+                    .child(
+                        div()
+                            .text_size(px(13.0 * s))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(tokens.text)
+                            .truncate()
+                            .child(issue.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5 * s))
+                            .text_color(tokens.error)
+                            .truncate()
+                            .child(issue.reason.clone()),
+                    ),
+            );
+        }
+
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .bg(tokens.overlay_bg)
+                .flex()
+                .items_start()
+                .justify_center()
+                .pt(px(96.0))
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                    this.cancel_quit_confirm(window, cx);
+                }))
+                .child(
+                    div()
+                        .id("quit-confirm-modal")
+                        .test_support()
+                        .w(px(460.0 * s))
+                        .max_w(relative(0.92))
+                        .p(px(16.0 * s))
+                        .rounded(px(8.0))
+                        .bg(tokens.elevated_surface_bg)
+                        .border_1()
+                        .border_color(tokens.border)
+                        .shadow_lg()
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.0 * s))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                            if event.keystroke.key.as_str() == "escape" {
+                                cx.stop_propagation();
+                                this.cancel_quit_confirm(window, cx);
+                            }
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0 * s))
+                                .child(
+                                    div()
+                                        .text_size(px(14.5 * s))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(tokens.text)
+                                        .child(heading),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.5 * s))
+                                        .text_color(tokens.text_muted)
+                                        .child(
+                                            "Your edits remain backed up inside Z Pad. External files will not be overwritten if you quit now.",
+                                        ),
+                                ),
+                        )
+                        .child(list)
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap(px(8.0 * s))
+                                .pt(px(4.0 * s))
+                                .child(
+                                    Button::new("qc-cancel")
+                                        .ghost()
+                                        .small()
+                                        .label("Cancel")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.cancel_quit_confirm(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("qc-quit")
+                                        .danger()
+                                        .small()
+                                        .label("Quit Anyway")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.force_quit(window, cx);
+                                        })),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// Authentic 1:1 Zed floating command palette / file finder / pickers:
     /// - Minimal dim backdrop so editor context stays visible
     /// - `elevated_surface_bg` + crisp 1px `border` + subtle elevation shadow
@@ -2565,6 +3249,102 @@ impl Workspace {
     ) -> Option<gpui_kit::AnyElement> {
         let kind = self.palette?;
         let mono_font = SharedString::from(self.settings.mono_font_family.clone());
+
+        if kind == PaletteKind::GoToLine {
+            let line_count = self.active_line_count(cx);
+            let raw = self.palette_input.read(cx).value().to_string();
+            let hint = match crate::workspace::parse_line_col(&raw, line_count) {
+                Some((l, c)) => format!("Jump to line {l}, column {c} (1–{line_count})"),
+                None if raw.trim().is_empty() => format!("Lines 1–{line_count} · type line or line:col"),
+                None => "Invalid format · use line or line:col".to_string(),
+            };
+            let hint_color = if raw.trim().is_empty()
+                || crate::workspace::parse_line_col(&raw, line_count).is_some()
+            {
+                tokens.text_muted
+            } else {
+                tokens.error
+            };
+            return Some(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(tokens.overlay_bg)
+                    .flex()
+                    .items_start()
+                    .justify_center()
+                    .pt(px(84.0))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                        this.palette = None;
+                        this.focus_active_editor(window, cx);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .id("goto-line-modal")
+                            .test_support()
+                            .w(px(420.0 * s))
+                            .max_w(relative(0.92))
+                            .rounded(px(8.0))
+                            .bg(tokens.elevated_surface_bg)
+                            .border_1()
+                            .border_color(tokens.border)
+                            .shadow_lg()
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .capture_key_down(cx.listener(
+                                |this, event: &KeyDownEvent, window, cx| {
+                                    if event.keystroke.key.as_str() == "escape" {
+                                        cx.stop_propagation();
+                                        this.palette = None;
+                                        this.focus_active_editor(window, cx);
+                                        cx.notify();
+                                    }
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .h(px(44.0 * s))
+                                    .px(px(14.0 * s))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.0 * s))
+                                    .border_b_1()
+                                    .border_color(tokens.border_variant)
+                                    .child(zed_icon(icons::HASH, 15.0 * s, tokens.icon_muted))
+                                    .child(
+                                        div().flex_1().min_w(px(0.0)).child(
+                                            Input::new(&self.palette_input)
+                                                .appearance(false)
+                                                .bordered(false)
+                                                .focus_bordered(false)
+                                                .text_size(px(14.0 * s)),
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .h(px(30.0 * s))
+                                    .px(px(14.0 * s))
+                                    .bg(tokens.status_bar_bg)
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .text_size(px(11.5 * s))
+                                    .child(div().text_color(hint_color).child(hint))
+                                    .child(
+                                        div()
+                                            .font_family(mono_font)
+                                            .text_color(tokens.text_placeholder)
+                                            .child("enter jump · esc"),
+                                    ),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
 
         if kind == PaletteKind::RenameMeta {
             let live_tags: Vec<String> = self
@@ -2803,6 +3583,7 @@ impl Workspace {
             PaletteKind::Eols => ("Select Line Ending", icons::REFRESH),
             PaletteKind::Themes => ("Theme Selector", icons::SETTINGS),
             PaletteKind::RenameMeta => ("Rename & Tags", icons::EDIT),
+            PaletteKind::GoToLine => ("Go to Line", icons::HASH),
         };
         let count_label = if items.len() == 1 {
             "1 item".to_string()

@@ -65,7 +65,7 @@ impl AppStore {
         self.base_dir.join("tabs")
     }
 
-    fn tab_content_path(&self, id: TabId) -> PathBuf {
+    pub fn tab_content_path(&self, id: TabId) -> PathBuf {
         self.tabs_dir().join(format!("{id}.md"))
     }
 
