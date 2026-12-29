@@ -73,10 +73,6 @@ pub const SUN: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 
   <path d="M8 1.75V3.1M8 12.9V14.25M1.75 8H3.1M12.9 8H14.25M3.58 3.58L4.54 4.54M11.46 11.46L12.42 12.42M12.42 3.58L11.46 4.54M4.54 11.46L3.58 12.42" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>
 </svg>"#;
 
-pub const MOON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
-  <path d="M12.85 9.65A5.15 5.15 0 0 1 6.35 3.15A5.35 5.35 0 1 0 12.85 9.65Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/>
-</svg>"#;
-
 pub const WHITESPACE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
   <path d="M6.5 13V3.25H12.25M9.5 3.25V13" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/>
   <path d="M6.5 3.25C4.5 3.25 3.25 4.5 3.25 6.1C3.25 7.7 4.5 8.9 6.5 8.9" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>

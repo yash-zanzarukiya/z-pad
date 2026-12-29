@@ -234,174 +234,105 @@ fn build_app_menu_from_state(
     let ws_sys = workspace_entity;
 
     menu = menu
-        .item(
-            PopupMenuItem::new("New Note")
-                .icon(Icon::default().data(icons::PLUS))
-                .action(Box::new(NewNote)),
-        )
-        .item(
-            PopupMenuItem::new("Open File…")
-                .icon(Icon::default().data(icons::FOLDER_OPEN))
-                .action(Box::new(OpenFile)),
-        )
+        .item(PopupMenuItem::new("New Note").action(Box::new(NewNote)))
+        .item(PopupMenuItem::new("Open File…").action(Box::new(OpenFile)))
         .item(
             PopupMenuItem::new("Save")
-                .icon(Icon::default().data(icons::SAVE))
                 .disabled(!has_tab)
                 .action(Box::new(SaveFile)),
         )
         .item(
             PopupMenuItem::new("Save As…")
-                .icon(Icon::default().data(icons::COPY))
                 .disabled(!has_tab)
                 .action(Box::new(SaveFileAs)),
         )
         .separator()
         .item(
             PopupMenuItem::new("Command Palette…")
-                .icon(Icon::default().data(icons::COMMAND))
                 .action(Box::new(ToggleCommandPalette)),
         )
-        .submenu_with_icon(
-            Some(Icon::default().data(icons::FOLDER)),
-            "Go",
-            window,
-            cx,
-            move |sub, _, _| {
-                sub.item(
-                    PopupMenuItem::new("Notes & Open Files…")
-                        .icon(Icon::default().data(icons::FILE_NOTE))
-                        .action(Box::new(ToggleNotesPalette)),
+        .submenu("Go", window, cx, move |sub, _, _| {
+            sub.item(
+                PopupMenuItem::new("Notes & Open Files…")
+                    .action(Box::new(ToggleNotesPalette)),
+            )
+            .item(
+                PopupMenuItem::new("Recent Files…")
+                    .action(Box::new(ToggleRecentPalette)),
+            )
+            .item(
+                PopupMenuItem::new("Trash Bin…")
+                    .action(Box::new(ToggleBinPalette)),
+            )
+        })
+        .submenu("View", window, cx, move |sub, _, _| {
+            sub.item(
+                PopupMenuItem::new(if is_preview {
+                    "Raw Editor"
+                } else {
+                    "Markdown Preview"
+                })
+                .disabled(!can_preview)
+                .action(Box::new(TogglePreview)),
+            )
+            .separator()
+            .item(
+                PopupMenuItem::new("Title Bar")
+                    .checked(show_title_bar)
+                    .action(Box::new(ToggleTitleBar)),
+            )
+            .item(
+                PopupMenuItem::new("Soft Wrap")
+                    .checked(soft_wrap)
+                    .action(Box::new(ToggleSoftWrap)),
+            )
+            .item(
+                PopupMenuItem::new("Line Numbers")
+                    .checked(line_numbers)
+                    .action(Box::new(ToggleLineNumbers)),
+            )
+            .item(
+                PopupMenuItem::new("Show Invisibles")
+                    .checked(show_whitespace)
+                    .action(Box::new(ToggleWhitespace)),
+            )
+            .separator()
+            .item(PopupMenuItem::new("Zoom In").action(Box::new(ZoomIn)))
+            .item(PopupMenuItem::new("Zoom Out").action(Box::new(ZoomOut)))
+            .item(PopupMenuItem::new("Reset Editor Zoom").action(Box::new(ZoomReset)))
+            .separator()
+            .item(PopupMenuItem::new("Increase UI Size").action(Box::new(UiZoomIn)))
+            .item(PopupMenuItem::new("Decrease UI Size").action(Box::new(UiZoomOut)))
+            .item(PopupMenuItem::new("Reset UI Size").action(Box::new(UiZoomReset)))
+        })
+        .submenu("Note", window, cx, move |sub, _, _| {
+            let mut m = sub
+                .item(
+                    PopupMenuItem::new("Rename & Tags…")
+                        .disabled(!has_tab)
+                        .action(Box::new(ToggleRenameModal)),
                 )
                 .item(
-                    PopupMenuItem::new("Recent Files…")
-                        .icon(Icon::default().data(icons::FOLDER_OPEN))
-                        .action(Box::new(ToggleRecentPalette)),
-                )
-                .item(
-                    PopupMenuItem::new("Trash Bin…")
-                        .icon(Icon::default().data(icons::TRASH))
-                        .action(Box::new(ToggleBinPalette)),
-                )
-            },
-        )
-        .submenu_with_icon(
-            Some(Icon::default().data(icons::EYE)),
-            "View",
-            window,
-            cx,
-            move |sub, _, _| {
-                sub.item(
-                    PopupMenuItem::new(if is_preview {
-                        "Raw Editor"
-                    } else {
-                        "Markdown Preview"
-                    })
-                    .icon(Icon::default().data(icons::EYE))
-                    .disabled(!can_preview)
-                    .action(Box::new(TogglePreview)),
-                )
-                .separator()
-                .item(
-                    PopupMenuItem::new("Title Bar")
-                        .checked(show_title_bar)
-                        .action(Box::new(ToggleTitleBar)),
-                )
-                .item(
-                    PopupMenuItem::new("Soft Wrap")
-                        .checked(soft_wrap)
-                        .action(Box::new(ToggleSoftWrap)),
-                )
-                .item(
-                    PopupMenuItem::new("Line Numbers")
-                        .checked(line_numbers)
-                        .action(Box::new(ToggleLineNumbers)),
-                )
-                .item(
-                    PopupMenuItem::new("Show Invisibles")
-                        .checked(show_whitespace)
-                        .action(Box::new(ToggleWhitespace)),
-                )
-                .separator()
-                .item(
-                    PopupMenuItem::new("Zoom In")
-                        .icon(Icon::default().data(icons::PLUS))
-                        .action(Box::new(ZoomIn)),
-                )
-                .item(
-                    PopupMenuItem::new("Zoom Out")
-                        .icon(Icon::default().data(icons::MINUS))
-                        .action(Box::new(ZoomOut)),
-                )
-                .item(
-                    PopupMenuItem::new("Reset Editor Zoom")
-                        .icon(Icon::default().data(icons::HASH))
-                        .action(Box::new(ZoomReset)),
-                )
-                .separator()
-                .item(
-                    PopupMenuItem::new("Increase UI Size")
-                        .icon(Icon::default().data(icons::PLUS))
-                        .action(Box::new(UiZoomIn)),
-                )
-                .item(
-                    PopupMenuItem::new("Decrease UI Size")
-                        .icon(Icon::default().data(icons::MINUS))
-                        .action(Box::new(UiZoomOut)),
-                )
-                .item(
-                    PopupMenuItem::new("Reset UI Size")
-                        .icon(Icon::default().data(icons::HASH))
-                        .action(Box::new(UiZoomReset)),
-                )
-            },
-        )
-        .submenu_with_icon(
-            Some(Icon::default().data(icons::EDIT)),
-            "Note",
-            window,
-            cx,
-            move |sub, _, _| {
-                let mut m = sub
-                    .item(
-                        PopupMenuItem::new("Rename & Tags…")
-                            .icon(Icon::default().data(icons::EDIT))
-                            .disabled(!has_tab)
-                            .action(Box::new(ToggleRenameModal)),
-                    )
-                    .item(
-                        PopupMenuItem::new(if is_pinned { "Unpin Tab" } else { "Pin Tab" })
-                            .icon(Icon::default().data(icons::PIN))
-                            .disabled(!has_tab)
-                            .action(Box::new(TogglePinTab)),
-                    );
-                if has_tab && !is_file {
-                    m = m.separator().item(
-                        PopupMenuItem::new("Move to Trash Bin")
-                            .icon(Icon::default().data(icons::TRASH))
-                            .danger()
-                            .action(Box::new(DeleteNoteToBin)),
-                    );
-                }
-                m
-            },
-        )
-        .submenu_with_icon(
-            Some(Icon::default().data(if active_theme == ThemeMode::Dark {
-                icons::MOON
-            } else {
-                icons::SUN
-            })),
-            "Theme",
-            window,
-            cx,
-            move |sub, _, _| {
-                let e1 = ws_vd.clone();
-                let e2 = ws_vl.clone();
-                let e3 = ws_od.clone();
-                let e4 = ws_ol.clone();
-                let e5 = ws_sys.clone();
-                sub.item(
+                    PopupMenuItem::new(if is_pinned { "Unpin Tab" } else { "Pin Tab" })
+                        .disabled(!has_tab)
+                        .action(Box::new(TogglePinTab)),
+                );
+            if has_tab && !is_file {
+                m = m.separator().item(
+                    PopupMenuItem::new("Move to Trash Bin")
+                        .danger()
+                        .action(Box::new(DeleteNoteToBin)),
+                );
+            }
+            m
+        })
+        .submenu("Theme", window, cx, move |sub, _, _| {
+            let e1 = ws_vd.clone();
+            let e2 = ws_vl.clone();
+            let e3 = ws_od.clone();
+            let e4 = ws_ol.clone();
+            let e5 = ws_sys.clone();
+            sub.item(
                     PopupMenuItem::new("Vercel Dark")
                         .checked(active_preset == ThemePreset::Vercel && active_theme == ThemeMode::Dark)
                         .on_click(move |_, window, cx| {
@@ -452,12 +383,10 @@ fn build_app_menu_from_state(
                     PopupMenuItem::new("Theme Selector…")
                         .action(Box::new(ToggleThemePicker)),
                 )
-            },
-        )
+        })
         .separator()
         .item(
             PopupMenuItem::new("Quit Z Pad")
-                .icon(Icon::default().data(icons::QUIT))
                 .danger()
                 .action(Box::new(Quit)),
         );
@@ -891,9 +820,9 @@ impl Workspace {
         let entity = cx.entity();
         let entity_menu = entity.clone();
         let entity_overflow = entity.clone();
-        let overflow_items: Vec<(TabId, String, bool, LanguageId, bool)> = open_tabs
+        let overflow_items: Vec<(TabId, String, bool)> = open_tabs
             .iter()
-            .map(|t| (t.id, t.title.clone(), t.active, t.lang, t.is_file))
+            .map(|t| (t.id, t.title.clone(), t.active))
             .collect();
 
         let mut bar = div()
@@ -1115,7 +1044,6 @@ impl Workspace {
                     menu = menu
                         .item(
                             PopupMenuItem::new(if pinned { "Unpin Tab" } else { "Pin Tab" })
-                                .icon(Icon::default().data(icons::PIN))
                                 .on_click(move |_, _, cx| {
                                     e1.update(cx, |ws, cx| {
                                         ws.toggle_pin(id);
@@ -1125,7 +1053,6 @@ impl Workspace {
                         )
                         .item(
                             PopupMenuItem::new("Rename & Tags…")
-                                .icon(Icon::default().data(icons::EDIT))
                                 .on_click(move |_, window, cx| {
                                     e2.update(cx, |ws, cx| {
                                         ws.select_tab(id, window, cx);
@@ -1139,7 +1066,6 @@ impl Workspace {
                             .separator()
                             .item(
                                 PopupMenuItem::new("Copy Path")
-                                    .icon(Icon::default().data(icons::COPY))
                                     .on_click(move |_, _, cx| {
                                         e3.update(cx, |ws, cx| {
                                             ws.copy_tab_path(id, cx);
@@ -1149,7 +1075,6 @@ impl Workspace {
                             )
                             .item(
                                 PopupMenuItem::new("Reveal in Explorer")
-                                    .icon(Icon::default().data(icons::FOLDER_OPEN))
                                     .on_click(move |_, _, cx| {
                                         e4.update(cx, |ws, cx| {
                                             ws.reveal_tab_in_explorer(id);
@@ -1163,7 +1088,6 @@ impl Workspace {
                         .separator()
                         .item(
                             PopupMenuItem::new("Close")
-                                .icon(Icon::default().data(icons::CLOSE))
                                 .on_click(move |_, window, cx| {
                                     e5.update(cx, |ws, cx| ws.close_tab(id, window, cx));
                                 }),
@@ -1188,7 +1112,6 @@ impl Workspace {
                     if !is_file {
                         menu = menu.separator().item(
                             PopupMenuItem::new("Move to Trash Bin")
-                                .icon(Icon::default().data(icons::TRASH))
                                 .danger()
                                 .on_click(move |_, window, cx| {
                                     e8.update(cx, |ws, cx| {
@@ -1263,13 +1186,11 @@ impl Workspace {
                         .icon(zed_icon(icons::CHEVRON_DOWN, 13.0 * s, tokens.icon_muted))
                         .tooltip("Open Tabs")
                         .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
-                            for (tid, title, is_active, lang, is_f) in &overflow_items {
-                                let (svg, _) = file_icon_spec(*lang, *is_f, tokens);
+                            for (tid, title, is_active) in &overflow_items {
                                 let tid = *tid;
                                 let e = entity_overflow.clone();
                                 menu = menu.item(
                                     PopupMenuItem::new(title.clone())
-                                        .icon(Icon::default().data(svg))
                                         .checked(*is_active)
                                         .on_click(move |_, window, cx| {
                                             e.update(cx, |ws, cx| ws.select_tab(tid, window, cx));
@@ -1584,7 +1505,6 @@ impl Workspace {
                                     menu = menu
                                         .item(
                                             PopupMenuItem::new("Rename & Tags…")
-                                                .icon(Icon::default().data(icons::EDIT))
                                                 .on_click(move |_, window, cx| {
                                                     e1.update(cx, |ws, cx| {
                                                         ws.open_palette(
@@ -1601,7 +1521,6 @@ impl Workspace {
                                             } else {
                                                 "Pin Tab"
                                             })
-                                            .icon(Icon::default().data(icons::PIN))
                                             .on_click(move |_, _, cx| {
                                                 e2.update(cx, |ws, cx| {
                                                     ws.toggle_pin(tab_id);
@@ -1611,13 +1530,10 @@ impl Workspace {
                                         )
                                         .separator()
                                         .item(
-                                            PopupMenuItem::new("Save")
-                                                .icon(Icon::default().data(icons::SAVE))
-                                                .action(Box::new(SaveFile)),
+                                            PopupMenuItem::new("Save").action(Box::new(SaveFile)),
                                         )
                                         .item(
                                             PopupMenuItem::new("Save As…")
-                                                .icon(Icon::default().data(icons::COPY))
                                                 .action(Box::new(SaveFileAs)),
                                         );
                                     if is_file {
@@ -1625,7 +1541,6 @@ impl Workspace {
                                             .separator()
                                             .item(
                                                 PopupMenuItem::new("Copy Path")
-                                                    .icon(Icon::default().data(icons::COPY))
                                                     .on_click(move |_, _, cx| {
                                                         e3.update(cx, |ws, cx| {
                                                             ws.copy_tab_path(tab_id, cx);
@@ -1635,7 +1550,6 @@ impl Workspace {
                                             )
                                             .item(
                                                 PopupMenuItem::new("Reveal in Explorer")
-                                                    .icon(Icon::default().data(icons::FOLDER_OPEN))
                                                     .on_click(move |_, _, cx| {
                                                         e4.update(cx, |ws, cx| {
                                                             ws.reveal_tab_in_explorer(tab_id);
@@ -1646,7 +1560,6 @@ impl Workspace {
                                     } else {
                                         menu = menu.separator().item(
                                             PopupMenuItem::new("Move to Trash Bin")
-                                                .icon(Icon::default().data(icons::TRASH))
                                                 .danger()
                                                 .on_click(move |_, window, cx| {
                                                     e5.update(cx, |ws, cx| {
