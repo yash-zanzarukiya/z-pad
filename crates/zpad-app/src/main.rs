@@ -195,13 +195,6 @@ fn main() {
         .map(|s| s.load_keymap())
         .unwrap_or_default();
 
-    #[cfg(target_os = "windows")]
-    if let Some(store) = &app_store {
-        zpad_platform::windows_shell::ensure_release_autostart(
-            &store.base_dir().join(".autostart-initialized"),
-        );
-    }
-
     let saved_bounds = initial_settings.window_bounds;
     let theme_settings = initial_settings.clone();
 

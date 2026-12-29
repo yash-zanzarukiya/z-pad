@@ -1,5 +1,5 @@
 //! Windows native shell: real CreateNamedPipeW single-instance IPC, system tray,
-//! DWM dark/light & backdrop sync, IsIconic-safe bring-to-front, and CREATE_NO_WINDOW autostart.
+//! DWM dark/light sync, IsIconic-safe bring-to-front, and monitor bounds checks.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -213,38 +213,6 @@ pub fn bring_to_front(hwnd_raw: isize) {
             let _ = ShowWindow(hwnd, SW_SHOW);
         }
         let _ = SetForegroundWindow(hwnd);
-    }
-}
-
-/// Registers the current executable in HKCU Run on first release run only (no console flash).
-#[cfg(target_os = "windows")]
-pub fn ensure_release_autostart(marker_path: &std::path::Path) {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    if !crate::should_initialize_autostart(marker_path) {
-        return;
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        let value = format!("\"{}\"", exe.display());
-        let ok = std::process::Command::new("reg")
-            .args([
-                "add",
-                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                "/v",
-                "ZPad",
-                "/t",
-                "REG_SZ",
-                "/d",
-                &value,
-                "/f",
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status()
-            .is_ok_and(|s| s.success());
-        if ok {
-            let _ = crate::mark_autostart_initialized(marker_path);
-        }
     }
 }
 

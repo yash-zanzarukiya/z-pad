@@ -70,19 +70,6 @@ pub fn open_external(target: &str) -> anyhow::Result<()> {
     open::that(target).map_err(|e| anyhow::anyhow!("failed to open '{target}': {e}"))
 }
 
-/// Release-only one-shot autostart marker helper.
-/// Prevents debug builds from registering transient `target/debug/*.exe` startup entries.
-pub fn should_initialize_autostart(marker_path: &Path) -> bool {
-    !cfg!(debug_assertions) && !marker_path.exists()
-}
-
-pub fn mark_autostart_initialized(marker_path: &Path) -> std::io::Result<()> {
-    if let Some(parent) = marker_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(marker_path, b"1")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

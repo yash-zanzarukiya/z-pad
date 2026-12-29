@@ -99,7 +99,6 @@ pub struct Settings {
     pub show_title_bar: bool,
     pub window_bounds: Option<WindowBounds>,
     pub recent_files: Vec<PathBuf>,
-    pub autostart_initialized: bool,
 }
 
 impl Default for Settings {
@@ -119,7 +118,6 @@ impl Default for Settings {
             show_title_bar: true,
             window_bounds: None,
             recent_files: Vec::new(),
-            autostart_initialized: false,
         }
     }
 }
