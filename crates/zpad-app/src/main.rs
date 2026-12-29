@@ -258,13 +258,18 @@ fn main() {
                     while let Ok(ev) = shell_rx.try_recv() {
                         match ev {
                             ShellEvent::ShowPanel => {
+                                // Bring to front outside view.update so synchronous Win32
+                                // activation messages cannot re-enter GPUI while borrowed.
+                                #[cfg(target_os = "windows")]
+                                {
+                                    let hwnd = cx.update(|cx| view.read(cx).hwnd);
+                                    if let Some(hwnd) = hwnd {
+                                        zpad_platform::windows_shell::bring_to_front(hwnd);
+                                    }
+                                }
                                 cx.update(|cx| {
                                     let _ = win_handle.update(cx, |_, window, cx| {
                                         view.update(cx, |ws, cx| {
-                                            #[cfg(target_os = "windows")]
-                                            if let Some(hwnd) = ws.hwnd {
-                                                zpad_platform::windows_shell::bring_to_front(hwnd);
-                                            }
                                             ws.reconcile_active_tab(window, cx);
                                             ws.focus_active_editor(window, cx);
                                         });
@@ -273,13 +278,16 @@ fn main() {
                                 });
                             }
                             ShellEvent::OpenFile(path) => {
+                                #[cfg(target_os = "windows")]
+                                {
+                                    let hwnd = cx.update(|cx| view.read(cx).hwnd);
+                                    if let Some(hwnd) = hwnd {
+                                        zpad_platform::windows_shell::bring_to_front(hwnd);
+                                    }
+                                }
                                 cx.update(|cx| {
                                     let _ = win_handle.update(cx, |_, window, cx| {
                                         view.update(cx, |ws, cx| {
-                                            #[cfg(target_os = "windows")]
-                                            if let Some(hwnd) = ws.hwnd {
-                                                zpad_platform::windows_shell::bring_to_front(hwnd);
-                                            }
                                             ws.open_file_path(path, window, cx);
                                         });
                                         window.activate_window();

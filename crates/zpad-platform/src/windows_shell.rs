@@ -16,6 +16,21 @@ pub enum ShellEvent {
     QuitRequested,
 }
 
+fn parse_ipc_line(line: &str) -> Option<ShellEvent> {
+    let line = line.trim_end_matches(['\r', '\n']);
+    if let Some(path) = line.strip_prefix("OPEN:") {
+        let p = PathBuf::from(path.trim());
+        if !p.as_os_str().is_empty() {
+            return Some(ShellEvent::OpenFile(p));
+        }
+        None
+    } else if line.trim() == "SHOW" {
+        Some(ShellEvent::ShowPanel)
+    } else {
+        None
+    }
+}
+
 /// Checks single-instance ownership.
 /// Returns `true` if this process is the primary instance, or `false` after forwarding
 /// `startup_file` (if any) to the already-running instance via named pipe.
@@ -111,13 +126,17 @@ pub fn ensure_single_instance(startup_file: Option<&PathBuf>, tx: Sender<ShellEv
 
                     let text = String::from_utf8_lossy(&collected);
                     for line in text.lines() {
-                        if let Some(path) = line.strip_prefix("OPEN:") {
-                            let p = PathBuf::from(path.trim());
-                            if p.is_file() {
-                                let _ = tx.send(ShellEvent::OpenFile(p));
+                        if let Some(ev) = parse_ipc_line(line) {
+                            match ev {
+                                ShellEvent::OpenFile(p) => {
+                                    if p.is_file() {
+                                        let _ = tx.send(ShellEvent::OpenFile(p));
+                                    }
+                                }
+                                other => {
+                                    let _ = tx.send(other);
+                                }
                             }
-                        } else if line.trim() == "SHOW" {
-                            let _ = tx.send(ShellEvent::ShowPanel);
                         }
                     }
                     unsafe { DisconnectNamedPipe(pipe) };
@@ -294,4 +313,22 @@ pub fn start_system_tray(
     });
 
     Ok(tray)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_ipc_line_handles_spaces_crlf_and_show() {
+        match parse_ipc_line("OPEN:C:\\My Notes\\draft file.md\r\n") {
+            Some(ShellEvent::OpenFile(p)) => {
+                assert_eq!(p, PathBuf::from(r"C:\My Notes\draft file.md"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(matches!(parse_ipc_line("SHOW\r\n"), Some(ShellEvent::ShowPanel)));
+        assert!(parse_ipc_line("OPEN:   \r\n").is_none());
+        assert!(parse_ipc_line("UNKNOWN").is_none());
+    }
 }

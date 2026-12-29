@@ -1,13 +1,13 @@
 use gpui_kit::{
-    AppContext as _, ClipboardItem, Context, Entity, FocusHandle, ScrollHandle, Subscription,
-    Window,
+    AppContext as _, ClipboardItem, Context, Entity, FocusHandle, PathPromptOptions, ScrollHandle,
+    Subscription, Window,
     component::{
         Theme,
         input::{EditorState, InputEvent, InputState, TabSize},
     },
     px,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use zpad_core::{
     BinEntry, FileEncoding, FileEol, Freshness, LanguageId, Settings, Tab, TabId, TabMeta,
     TabsIndex, ViewMode, fuzzy_match,
@@ -34,6 +34,58 @@ pub fn compact_parent_dir(path: &std::path::Path) -> String {
         return String::new();
     };
     compact_display_path(parent)
+}
+
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    if let Some(s) = path.to_str()
+        && let Some(rest) = s.strip_prefix(r"\\?\")
+        && !rest.starts_with(r"UNC\")
+    {
+        return PathBuf::from(rest);
+    }
+    path
+}
+
+fn normalize_file_path(path: PathBuf) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(&path) {
+        strip_windows_verbatim_prefix(canon)
+    } else {
+        strip_windows_verbatim_prefix(path)
+    }
+}
+
+fn paths_match(a: &Path, b: &Path) -> bool {
+    let na = normalize_file_path(a.to_path_buf());
+    let nb = normalize_file_path(b.to_path_buf());
+    #[cfg(target_os = "windows")]
+    {
+        na.to_string_lossy()
+            .replace('/', "\\")
+            .eq_ignore_ascii_case(&nb.to_string_lossy().replace('/', "\\"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        na == nb
+    }
+}
+
+fn sanitize_suggested_filename(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '-',
+            c if c.is_control() => '-',
+            c => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(|c: char| c == ' ' || c == '.');
+    if trimmed.is_empty() {
+        "note.md".to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 pub fn language_to_kit_name(lang: LanguageId) -> &'static str {
@@ -695,17 +747,48 @@ impl Workspace {
     }
 
     pub fn open_file_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(path) = rfd::FileDialog::new().pick_file() {
-            self.open_file_path(path, window, cx);
-        }
+        self.palette = None;
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: None,
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = receiver.await;
+            let _ = this.update_in(cx, |ws, window, cx| match result {
+                Ok(Ok(Some(paths))) => {
+                    for path in paths {
+                        ws.open_file_path(path, window, cx);
+                    }
+                }
+                Ok(Ok(None)) => {}
+                Ok(Err(e)) => {
+                    ws.flash(format!("Open failed: {e}"));
+                    cx.notify();
+                }
+                Err(_) => {}
+            });
+        })
+        .detach();
     }
 
     pub fn open_file_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(idx) = self
-            .tabs
-            .iter()
-            .position(|t| t.meta.file_path.as_ref() == Some(&path))
-        {
+        let path = normalize_file_path(path);
+        if !path.is_file() {
+            self.flash(format!(
+                "Open failed: not a file ({})",
+                compact_display_path(&path)
+            ));
+            cx.notify();
+            return;
+        }
+        if let Some(idx) = self.tabs.iter().position(|t| {
+            t.meta
+                .file_path
+                .as_deref()
+                .is_some_and(|existing| paths_match(existing, &path))
+        }) {
             self.tabs[idx].meta.open = true;
             self.tabs[idx].meta.closed_at = None;
             let id = self.tabs[idx].meta.id;
@@ -778,9 +861,15 @@ impl Workspace {
             cx.notify();
             return;
         }
-        let path = tab.meta.file_path.clone().unwrap();
-        let encoding = tab.meta.file_encoding.unwrap();
-        let eol = tab.meta.file_eol.unwrap();
+        let (Some(path), Some(encoding), Some(eol)) = (
+            tab.meta.file_path.clone(),
+            tab.meta.file_encoding,
+            tab.meta.file_eol,
+        ) else {
+            self.flash("Save failed: incomplete file metadata — use Save As (F12)");
+            cx.notify();
+            return;
+        };
         let text = tab.editor.read(cx).value().to_string();
 
         match write_file_encoded(&path, &text, encoding, eol) {
@@ -812,42 +901,89 @@ impl Workspace {
     }
 
     pub fn save_active_as(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let default_name = self
-            .active_tab()
-            .map(|t| t.display_title(cx))
-            .unwrap_or_else(|| "note.md".to_string());
-        let Some(path) = rfd::FileDialog::new()
-            .set_file_name(default_name)
-            .save_file()
-        else {
+        let Some(tab) = self.active_tab() else {
             return;
         };
-        let Some(tab) = self.active_tab() else { return };
-        let encoding = tab.meta.file_encoding.unwrap_or(FileEncoding::Utf8);
-        let eol = tab.meta.file_eol.unwrap_or(FileEol::Lf);
-        let text = tab.editor.read(cx).value().to_string();
+        let tab_id = tab.meta.id;
+        let initial_dir = tab
+            .meta
+            .file_path
+            .as_deref()
+            .and_then(|p| p.parent())
+            .filter(|p| p.is_dir())
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        let suggested_name = if tab.meta.is_file_backed() {
+            tab.meta
+                .file_path
+                .as_deref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .map(sanitize_suggested_filename)
+                .unwrap_or_else(|| "note.md".to_string())
+        } else {
+            let raw = sanitize_suggested_filename(&tab.display_title(cx));
+            if Path::new(&raw).extension().is_some() {
+                raw
+            } else {
+                format!("{raw}.md")
+            }
+        };
+
+        self.palette = None;
+        let receiver = cx.prompt_for_new_path(&initial_dir, Some(&suggested_name));
+        cx.spawn_in(window, async move |this, cx| {
+            let result = receiver.await;
+            let _ = this.update_in(cx, |ws, window, cx| match result {
+                Ok(Ok(Some(path))) => ws.save_tab_as_path(tab_id, path, window, cx),
+                Ok(Ok(None)) => {}
+                Ok(Err(e)) => {
+                    ws.flash(format!("Save As failed: {e}"));
+                    cx.notify();
+                }
+                Err(_) => {}
+            });
+        })
+        .detach();
+    }
+
+    fn save_tab_as_path(
+        &mut self,
+        tab_id: TabId,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = normalize_file_path(path);
+        let Some(pos) = self.tabs.iter().position(|t| t.meta.id == tab_id) else {
+            self.flash("Save As cancelled: tab was closed");
+            cx.notify();
+            return;
+        };
+        let encoding = self.tabs[pos].meta.file_encoding.unwrap_or(FileEncoding::Utf8);
+        let eol = self.tabs[pos].meta.file_eol.unwrap_or(FileEol::Lf);
+        let text = self.tabs[pos].editor.read(cx).value().to_string();
         match write_file_encoded(&path, &text, encoding, eol) {
             Ok(res) => {
                 let lang = LanguageId::from_path(&path);
                 let lang_name = language_to_kit_name(lang);
-                if let Some(t) = self.active_tab_mut() {
-                    t.meta.file_path = Some(path.clone());
-                    t.meta.file_encoding = Some(encoding);
-                    t.meta.file_eol = Some(eol);
-                    t.saved_encoding = Some(encoding);
-                    t.saved_eol = Some(eol);
-                    t.meta.language = Some(lang);
-                    t.meta.decoded_lossy = false;
-                    t.meta.synced_mtime = res.mtime;
-                    t.meta.is_dirty = false;
-                    t.conflict = false;
-                    t.stale = false;
-                    t.pristine_content = Some(text);
-                    t.editor.update(cx, |s, cx| {
-                        s.set_readonly(false, cx);
-                        s.set_highlighter(lang_name, cx);
-                    });
-                }
+                let t = &mut self.tabs[pos];
+                t.meta.file_path = Some(path.clone());
+                t.meta.file_encoding = Some(encoding);
+                t.meta.file_eol = Some(eol);
+                t.saved_encoding = Some(encoding);
+                t.saved_eol = Some(eol);
+                t.meta.language = Some(lang);
+                t.meta.decoded_lossy = false;
+                t.meta.synced_mtime = res.mtime;
+                t.meta.is_dirty = false;
+                t.conflict = false;
+                t.stale = false;
+                t.pristine_content = Some(text);
+                t.editor.update(cx, |s, cx| {
+                    s.set_readonly(false, cx);
+                    s.set_highlighter(lang_name, cx);
+                });
                 let _ = self.settings_store.update(|s| s.push_recent_file(path.clone()));
                 self.settings = self.settings_store.get();
                 self.persist_index();
@@ -861,7 +997,9 @@ impl Workspace {
                             .unwrap_or("file")
                     ));
                 }
-                self.focus_active_editor(window, cx);
+                if self.active_tab_id == Some(tab_id) {
+                    self.focus_active_editor(window, cx);
+                }
             }
             Err(e) => self.flash(format!("Save As failed: {e}")),
         }
@@ -956,7 +1094,14 @@ impl Workspace {
             if !tab.meta.is_file_backed() || !tab.meta.is_dirty || !tab.meta.can_save_in_place() {
                 continue;
             }
-            let path = tab.meta.file_path.clone().unwrap();
+            let (Some(path), Some(enc), Some(eol)) = (
+                tab.meta.file_path.clone(),
+                tab.meta.file_encoding,
+                tab.meta.file_eol,
+            ) else {
+                failed.push(tab.display_title(cx));
+                continue;
+            };
             let observed = file_mtime_ms(&path);
             if zpad_core::compute_freshness(tab.meta.is_dirty, tab.meta.synced_mtime, observed)
                 == Freshness::Conflict
@@ -965,8 +1110,6 @@ impl Workspace {
                 tab.stale = true;
                 continue;
             }
-            let enc = tab.meta.file_encoding.unwrap();
-            let eol = tab.meta.file_eol.unwrap();
             let text = tab.editor.read(cx).value().to_string();
             match write_file_encoded(&path, &text, enc, eol) {
                 Ok(res) => {
@@ -1016,7 +1159,16 @@ impl Workspace {
                 return;
             }
             if self.tabs[pos].meta.is_dirty && self.tabs[pos].meta.can_save_in_place() {
-                let path = self.tabs[pos].meta.file_path.clone().unwrap();
+                let (Some(path), Some(enc), Some(eol)) = (
+                    self.tabs[pos].meta.file_path.clone(),
+                    self.tabs[pos].meta.file_encoding,
+                    self.tabs[pos].meta.file_eol,
+                ) else {
+                    self.active_tab_id = Some(id);
+                    self.flash("Save failed — incomplete file metadata, tab kept open");
+                    cx.notify();
+                    return;
+                };
                 let observed = file_mtime_ms(&path);
                 if zpad_core::compute_freshness(
                     self.tabs[pos].meta.is_dirty,
@@ -1031,8 +1183,6 @@ impl Workspace {
                     cx.notify();
                     return;
                 }
-                let enc = self.tabs[pos].meta.file_encoding.unwrap();
-                let eol = self.tabs[pos].meta.file_eol.unwrap();
                 let text = self.tabs[pos].editor.read(cx).value().to_string();
                 if let Err(e) = write_file_encoded(&path, &text, enc, eol) {
                     self.active_tab_id = Some(id);
@@ -2044,5 +2194,34 @@ impl Workspace {
             }
             PaletteKind::RenameMeta => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_suggested_filename_strips_invalid_chars() {
+        assert_eq!(sanitize_suggested_filename("foo:bar/baz?*"), "foo-bar-baz--");
+        assert_eq!(sanitize_suggested_filename("   ...  "), "note.md");
+        assert_eq!(sanitize_suggested_filename("draft.txt"), "draft.txt");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn strip_verbatim_and_match_paths_on_windows() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\C:\Temp\note.md")),
+            PathBuf::from(r"C:\Temp\note.md")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\note.md")),
+            PathBuf::from(r"\\?\UNC\server\share\note.md")
+        );
+        assert!(paths_match(
+            Path::new(r"C:\Temp\Note.md"),
+            Path::new(r"c:/temp/note.md")
+        ));
     }
 }

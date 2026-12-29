@@ -19,7 +19,6 @@ gpui-kit.workspace = true
 rust-embed.workspace = true
 mimalloc.workspace = true
 anyhow.workspace = true
-rfd.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
 raw-window-handle.workspace = true

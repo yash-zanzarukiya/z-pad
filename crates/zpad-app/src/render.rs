@@ -164,10 +164,16 @@ impl Render for Workspace {
             .text_color(tokens.text)
             .font_family(ui_font)
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                let mut opened_any = false;
                 for p in paths.paths() {
                     if p.is_file() {
                         this.open_file_path(p.clone(), window, cx);
+                        opened_any = true;
                     }
+                }
+                if !opened_any && !paths.paths().is_empty() {
+                    this.flash("Only files can be opened");
+                    cx.notify();
                 }
             }));
 
