@@ -40,8 +40,9 @@ jobs:
       - name: Cache Cargo dependencies & target
         uses: Swatinem/rust-cache@v2
 
-      - name: Run workspace tests
-        run: cargo test --workspace
+      - name: Run core, storage, and platform tests
+        # Skips zpad-app so release CI does not compile gpui-kit twice (debug + release).
+        run: cargo test -p zpad-core -p zpad-storage -p zpad-platform
 
       - name: Build release binary
         run: cargo build --release -p zpad-app

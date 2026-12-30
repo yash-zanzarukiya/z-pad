@@ -3372,13 +3372,13 @@ impl Workspace {
         if kind == PaletteKind::GoToLine {
             let line_count = self.active_line_count(cx);
             let raw = self.palette_input.read(cx).value().to_string();
-            let hint = match crate::workspace::parse_line_col(&raw, line_count) {
+            let hint = match zpad_core::parse_line_col(&raw, line_count) {
                 Some((l, c)) => format!("Jump to line {l}, column {c} (1–{line_count})"),
                 None if raw.trim().is_empty() => format!("Lines 1–{line_count} · type line or line:col"),
                 None => "Invalid format · use line or line:col".to_string(),
             };
             let hint_color = if raw.trim().is_empty()
-                || crate::workspace::parse_line_col(&raw, line_count).is_some()
+                || zpad_core::parse_line_col(&raw, line_count).is_some()
             {
                 tokens.text_muted
             } else {

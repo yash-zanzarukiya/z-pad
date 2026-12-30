@@ -44,56 +44,18 @@ pub fn compact_parent_dir(path: &std::path::Path) -> String {
     compact_display_path(parent)
 }
 
-fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
-    #[cfg(target_os = "windows")]
-    if let Some(s) = path.to_str()
-        && let Some(rest) = s.strip_prefix(r"\\?\")
-        && !rest.starts_with(r"UNC\")
-    {
-        return PathBuf::from(rest);
-    }
-    path
-}
-
 fn normalize_file_path(path: PathBuf) -> PathBuf {
     if let Ok(canon) = std::fs::canonicalize(&path) {
-        strip_windows_verbatim_prefix(canon)
+        zpad_core::strip_windows_verbatim_prefix(canon)
     } else {
-        strip_windows_verbatim_prefix(path)
+        zpad_core::strip_windows_verbatim_prefix(path)
     }
 }
 
 fn paths_match(a: &Path, b: &Path) -> bool {
     let na = normalize_file_path(a.to_path_buf());
     let nb = normalize_file_path(b.to_path_buf());
-    #[cfg(target_os = "windows")]
-    {
-        na.to_string_lossy()
-            .replace('/', "\\")
-            .eq_ignore_ascii_case(&nb.to_string_lossy().replace('/', "\\"))
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        na == nb
-    }
-}
-
-fn sanitize_suggested_filename(raw: &str) -> String {
-    let cleaned: String = raw
-        .trim()
-        .chars()
-        .map(|c| match c {
-            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '-',
-            c if c.is_control() => '-',
-            c => c,
-        })
-        .collect();
-    let trimmed = cleaned.trim_matches(|c: char| c == ' ' || c == '.');
-    if trimmed.is_empty() {
-        "note.md".to_string()
-    } else {
-        trimmed.to_string()
-    }
+    zpad_core::normalized_paths_match(&na, &nb)
 }
 
 pub fn language_to_kit_name(lang: LanguageId) -> &'static str {
@@ -177,25 +139,6 @@ pub enum ClosedTabRecord {
 }
 
 const MAX_CLOSED_TABS: usize = 20;
-
-/// Parses a 1-based `line` or `line:col` (also accepts `line,col`) jump target,
-/// clamping the line number into `1..=line_count`.
-pub fn parse_line_col(raw: &str, line_count: usize) -> Option<(usize, usize)> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || line_count == 0 {
-        return None;
-    }
-    let (line_str, col_str) = match trimmed.split_once(':').or_else(|| trimmed.split_once(',')) {
-        Some((l, c)) => (l.trim(), Some(c.trim())),
-        None => (trimmed, None),
-    };
-    let line_1: usize = line_str.parse().ok()?;
-    let col_1: usize = match col_str {
-        Some(c) if !c.is_empty() => c.parse().ok()?,
-        _ => 1,
-    };
-    Some((line_1.clamp(1, line_count), col_1.max(1)))
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaletteKind {
@@ -1049,10 +992,10 @@ impl Workspace {
                 .as_deref()
                 .and_then(|p| p.file_name())
                 .and_then(|n| n.to_str())
-                .map(sanitize_suggested_filename)
+                .map(zpad_core::sanitize_suggested_filename)
                 .unwrap_or_else(|| "note.md".to_string())
         } else {
-            let raw = sanitize_suggested_filename(&tab.display_title(cx));
+            let raw = zpad_core::sanitize_suggested_filename(&tab.display_title(cx));
             if Path::new(&raw).extension().is_some() {
                 raw
             } else {
@@ -1561,7 +1504,7 @@ impl Workspace {
     pub fn apply_go_to_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raw = self.palette_input.read(cx).value().to_string();
         let line_count = self.active_line_count(cx);
-        let Some((line_1, col_1)) = parse_line_col(&raw, line_count) else {
+        let Some((line_1, col_1)) = zpad_core::parse_line_col(&raw, line_count) else {
             self.flash("Enter a line number or line:col (e.g. 42 or 42:12)");
             cx.notify();
             return;
@@ -2700,46 +2643,5 @@ impl Workspace {
             }
             PaletteKind::RenameMeta | PaletteKind::GoToLine => {}
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parse_line_col_handles_formats_and_clamps() {
-        assert_eq!(parse_line_col("12", 50), Some((12, 1)));
-        assert_eq!(parse_line_col(" 12:8 ", 50), Some((12, 8)));
-        assert_eq!(parse_line_col("12,4", 50), Some((12, 4)));
-        assert_eq!(parse_line_col("999", 50), Some((50, 1)));
-        assert_eq!(parse_line_col("0:0", 50), Some((1, 1)));
-        assert_eq!(parse_line_col("", 50), None);
-        assert_eq!(parse_line_col("abc", 50), None);
-        assert_eq!(parse_line_col("5", 0), None);
-    }
-
-    #[test]
-    fn sanitize_suggested_filename_strips_invalid_chars() {
-        assert_eq!(sanitize_suggested_filename("foo:bar/baz?*"), "foo-bar-baz--");
-        assert_eq!(sanitize_suggested_filename("   ...  "), "note.md");
-        assert_eq!(sanitize_suggested_filename("draft.txt"), "draft.txt");
-    }
-
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn strip_verbatim_and_match_paths_on_windows() {
-        assert_eq!(
-            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\C:\Temp\note.md")),
-            PathBuf::from(r"C:\Temp\note.md")
-        );
-        assert_eq!(
-            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\note.md")),
-            PathBuf::from(r"\\?\UNC\server\share\note.md")
-        );
-        assert!(paths_match(
-            Path::new(r"C:\Temp\Note.md"),
-            Path::new(r"c:/temp/note.md")
-        ));
     }
 }
