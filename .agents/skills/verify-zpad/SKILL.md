@@ -9,6 +9,8 @@ Interactive, persistent live session over `gpui-kit`'s in-process `driver` (Dire
 
 For the full driver command grammar, selectors, PowerShell quoting rules, and gotchas, read [`PROTOCOL.md`](PROTOCOL.md).
 
+On headless Linux or remote VMs without Windows D3D11, use [`verify-zpad-linux`](../verify-zpad-linux/SKILL.md).
+
 ## Steps
 
 1. **Build & start session**
