@@ -1,3 +1,4 @@
+pub mod global_hotkey;
 pub mod spell_check;
 pub mod updater;
 pub mod windows_shell;

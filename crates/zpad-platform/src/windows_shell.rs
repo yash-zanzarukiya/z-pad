@@ -198,22 +198,126 @@ pub fn is_rect_on_screen(_x: f32, _y: f32, w: f32, h: f32) -> bool {
     w >= 300.0 && h >= 200.0
 }
 
-/// Brings window to front without un-maximizing an already-maximized window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowToggleResult {
+    Shown,
+    Hidden,
+}
+
+/// Ensures a non-maximized, non-minimized window lies on an active monitor before showing.
+#[cfg(target_os = "windows")]
+unsafe fn ensure_window_on_screen(hwnd: *mut core::ffi::c_void) {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO,
+        MonitorFromRect,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowRect, IsIconic, IsZoomed, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+    };
+
+    unsafe {
+        if IsIconic(hwnd) != 0 || IsZoomed(hwnd) != 0 {
+            return;
+        }
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if GetWindowRect(hwnd, &mut rect) == 0 {
+            return;
+        }
+        if !MonitorFromRect(&rect, MONITOR_DEFAULTTONULL).is_null() {
+            return;
+        }
+        let hmon = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !hmon.is_null() && GetMonitorInfoW(hmon, &mut info) != 0 {
+            let work = info.rcWork;
+            let w = (rect.right - rect.left).max(320);
+            let h = (rect.bottom - rect.top).max(240);
+            let x = work.left + ((work.right - work.left) - w) / 2;
+            let y = work.top + ((work.bottom - work.top) - h) / 2;
+            let _ = SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                x,
+                y,
+                0,
+                0,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE,
+            );
+        }
+    }
+}
+
+/// Brings window to front without un-maximizing an already-maximized window
+/// and without synthesizing `VK_MENU` via `SendInput`.
 #[cfg(target_os = "windows")]
 pub fn bring_to_front(hwnd_raw: isize) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        IsIconic, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+        GetWindowPlacement, IsIconic, IsWindowVisible, IsZoomed, SW_RESTORE, SW_SHOW,
+        SW_SHOWMAXIMIZED, SetForegroundWindow, ShowWindow, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
     };
 
     let hwnd = hwnd_raw as *mut core::ffi::c_void;
     unsafe {
         if IsIconic(hwnd) != 0 {
             let _ = ShowWindow(hwnd, SW_RESTORE);
-        } else {
-            let _ = ShowWindow(hwnd, SW_SHOW);
+        } else if IsWindowVisible(hwnd) == 0 {
+            let mut placement = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            let restore_max = IsZoomed(hwnd) != 0
+                || (GetWindowPlacement(hwnd, &mut placement) != 0
+                    && (placement.showCmd == SW_SHOWMAXIMIZED as u32
+                        || (placement.flags & WPF_RESTORETOMAXIMIZED) != 0));
+            if restore_max {
+                let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+            } else {
+                ensure_window_on_screen(hwnd);
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
         }
         let _ = SetForegroundWindow(hwnd);
     }
+}
+
+/// Toggles the window from live OS state:
+/// - Visible, not minimized, and currently focused -> hide to system tray.
+/// - Otherwise (hidden in tray, minimized, or unfocused behind another window) -> bring to front.
+#[cfg(target_os = "windows")]
+pub fn toggle_window(hwnd_raw: isize) -> WindowToggleResult {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GA_ROOT, GetAncestor, GetForegroundWindow, IsIconic, IsWindowVisible, SW_HIDE, ShowWindow,
+    };
+
+    let hwnd = hwnd_raw as *mut core::ffi::c_void;
+    unsafe {
+        let visible = IsWindowVisible(hwnd) != 0;
+        let iconic = IsIconic(hwnd) != 0;
+        let fg = GetForegroundWindow();
+        let focused =
+            visible && !iconic && (fg == hwnd || (!fg.is_null() && GetAncestor(fg, GA_ROOT) == hwnd));
+        if focused {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            WindowToggleResult::Hidden
+        } else {
+            bring_to_front(hwnd_raw);
+            WindowToggleResult::Shown
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn toggle_window(_hwnd_raw: isize) -> WindowToggleResult {
+    WindowToggleResult::Shown
 }
 
 /// Hides the window to the system tray.

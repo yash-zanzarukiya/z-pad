@@ -9,8 +9,8 @@ Native Rust desktop note-taker and single-file editor built on **GPUI 0.3** via 
 - **Internal notes:** Owned by Z Pad (`tabs/*.md`), never stale, background drafts supported, taggable, recoverable via 3-day trash bin.
 - **Single-file editor:** Full encoding/EOL fidelity, external-change detection, conflict safety, and crash-safe atomic writes.
 - **Single-instance CLI forwarding:** Launching `z-pad.exe path/to/file` focuses the running window and opens the file via real Win32 named pipe (`CreateNamedPipeW`).
-- **System tray & release-only autostart:** Tray icon (`Open Z Pad` / `Quit` + left-click) and marker-gated release-only autostart (`CREATE_NO_WINDOW`).
-- **Dropped:** Text injection / snippet workflow, global hotkey toggle (`global-hotkey` removed), and v0.1 hand-rolled editor/buffer/theme crates.
+- **System tray, global hotkey & release-only autostart:** Tray icon (`Open Z Pad` / `Quit` + left-click), close-to-tray, native Win32 `RegisterHotKey` toggle (`Alt+L` default via `settings.json`, dedicated `GetMessageW` thread + `async-channel` wakeup), and marker-gated release-only autostart (`CREATE_NO_WINDOW`).
+- **Dropped:** Text injection / snippet workflow, `tauri-apps/global-hotkey` crate dependency, and v0.1 hand-rolled editor/buffer/theme crates.
 
 ---
 
@@ -72,7 +72,7 @@ z-pad/
 ## 5. Configuration & Shortcuts
 
 Stored in `z-pad-gpui/` (release) or `z-pad-gpui-dev/` (debug):
-- `settings.json`: theme, font families & sizes, tab size, soft wrap, show whitespace, line numbers, validated window bounds, recent files.
+- `settings.json`: theme, font families & sizes, tab size, soft wrap, show whitespace, line numbers, global hotkey (`global_hotkey_enabled`, `global_hotkey`), validated window bounds, recent files.
 - `keymap.json`: optional user keybinding overrides layered onto defaults.
 
 Default shortcuts: `Ctrl+N` new note, `Ctrl+O` open file, `Ctrl+S` save, `F12` save as, `Ctrl+W` close tab, `Ctrl+Tab`/`Ctrl+Shift+Tab` cycle tabs, `Ctrl+M` toggle preview, `Ctrl+F`/`Ctrl+H` find/replace, `Ctrl+D` next occurrence, `Ctrl+/` toggle comment, `Ctrl+P` notes, `Ctrl+K` commands, `Ctrl+R` recent, `Ctrl+Shift+D` trash bin, `F2` rename & tags, `Ctrl+=`/`-`/`0` zoom, `Ctrl+Shift+Backspace` delete note to bin, `Ctrl+Q` quit.

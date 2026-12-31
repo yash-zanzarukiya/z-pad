@@ -97,6 +97,8 @@ pub struct Settings {
     pub line_numbers: bool,
     pub spell_check: bool,
     pub show_title_bar: bool,
+    pub global_hotkey_enabled: bool,
+    pub global_hotkey: String,
     pub window_bounds: Option<WindowBounds>,
     pub recent_files: Vec<PathBuf>,
 }
@@ -116,6 +118,8 @@ impl Default for Settings {
             line_numbers: true,
             spell_check: false,
             show_title_bar: true,
+            global_hotkey_enabled: true,
+            global_hotkey: crate::GlobalHotkeyChord::default_toggle().to_string(),
             window_bounds: None,
             recent_files: Vec::new(),
         }

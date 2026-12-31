@@ -9671,6 +9671,7 @@ name = "zpad-app"
 version = "0.2.1"
 dependencies = [
  "anyhow",
+ "async-channel",
  "embed-resource",
  "gpui-kit",
  "mimalloc",

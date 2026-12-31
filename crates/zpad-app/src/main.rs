@@ -17,11 +17,12 @@ use mimalloc::MiMalloc;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use rust_embed::RustEmbed;
 use std::borrow::Cow;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 use workspace::{UpdateEvent, Workspace};
-use zpad_core::{KeymapConfig, Settings, ThemeMode};
-use zpad_platform::windows_shell::{ShellEvent, ensure_single_instance};
+use zpad_core::{GlobalHotkeyAction, GlobalHotkeyChord, KeymapConfig, Settings, ThemeMode};
+use zpad_platform::global_hotkey::{GlobalHotkeyEvent, GlobalHotkeyManager};
+use zpad_platform::windows_shell::{ShellEvent, WindowToggleResult, ensure_single_instance};
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -216,6 +217,8 @@ fn main() {
 
     let saved_bounds = initial_settings.window_bounds;
     let theme_settings = initial_settings.clone();
+    let hotkey_enabled = initial_settings.global_hotkey_enabled;
+    let hotkey_raw = initial_settings.global_hotkey.clone();
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -233,6 +236,61 @@ fn main() {
                 icon_bytes.as_deref(),
             )
             .ok();
+
+            let (hotkey_tx, hotkey_rx) = async_channel::bounded::<GlobalHotkeyEvent>(32);
+            let mut hotkey_startup_warning: Option<String> = None;
+            let hotkey_manager = match GlobalHotkeyManager::start(move |ev| {
+                let _ = hotkey_tx.try_send(ev);
+            }) {
+                Ok(mgr) => {
+                    if hotkey_enabled && !hotkey_raw.trim().is_empty() {
+                        match GlobalHotkeyChord::parse(&hotkey_raw) {
+                            Ok(chord) => {
+                                if let Err(err) =
+                                    mgr.set_binding(GlobalHotkeyAction::ToggleWindow, Some(chord))
+                                {
+                                    eprintln!("z-pad: {err}");
+                                    hotkey_startup_warning = Some(err.to_string());
+                                }
+                            }
+                            Err(err) => {
+                                let msg = format!("invalid global_hotkey '{hotkey_raw}': {err}");
+                                eprintln!("z-pad: {msg}");
+                                hotkey_startup_warning = Some(msg);
+                            }
+                        }
+                    }
+                    Some(Arc::new(mgr))
+                }
+                Err(err) => {
+                    eprintln!("z-pad: failed to start global hotkey thread: {err}");
+                    hotkey_startup_warning = Some(format!("global hotkey unavailable: {err}"));
+                    None
+                }
+            };
+
+            if let Some(mgr) = hotkey_manager.clone() {
+                let mgr_wake = Arc::clone(&mgr);
+                cx.on_system_wake(move |_cx| {
+                    for (action, err) in mgr_wake.reregister_all() {
+                        eprintln!(
+                            "z-pad: failed to re-register global hotkey '{}' after wake: {err}",
+                            action.display_label()
+                        );
+                    }
+                })
+                .detach();
+
+                cx.on_keyboard_layout_change(move |_cx| {
+                    for (action, err) in mgr.reregister_all() {
+                        eprintln!(
+                            "z-pad: failed to re-register global hotkey '{}' after layout change: {err}",
+                            action.display_label()
+                        );
+                    }
+                })
+                .detach();
+            }
 
             let bounds = match saved_bounds {
                 Some(wb)
@@ -292,16 +350,21 @@ fn main() {
                     })
                     .detach();
 
-                // Flush dirty files & persist bounds on OS close / Alt+F4; prompt if conflicted or flush fails.
+                // Close button / Alt+F4 hides to system tray; Quit stays explicit via menu/tray.
                 let weak_view = view.downgrade();
                 window.on_window_should_close(cx, move |window, cx| {
-                    let allow = weak_view
-                        .update(cx, |ws, cx| ws.request_quit(window, cx))
-                        .unwrap_or(true);
-                    if allow {
-                        cx.quit();
+                    let hwnd = weak_view
+                        .update(cx, |ws, _cx| {
+                            ws.save_window_bounds(window);
+                            ws.hwnd
+                        })
+                        .ok()
+                        .flatten();
+                    // Hide outside view.update so synchronous Win32 messages cannot re-enter GPUI.
+                    if let Some(hwnd) = hwnd {
+                        zpad_platform::windows_shell::hide_window(hwnd);
                     }
-                    allow
+                    false
                 });
 
                 view
@@ -310,10 +373,61 @@ fn main() {
             cx.spawn(async move |cx| {
                 #[cfg(target_os = "windows")]
                 let _keep_tray = tray_guard;
+                let _keep_hotkeys = hotkey_manager;
 
                 let Ok((win_handle, view)) = window_task.await else {
                     return;
                 };
+
+                if let Some(warning) = hotkey_startup_warning {
+                    cx.update(|cx| {
+                        view.update(cx, |ws, cx| {
+                            ws.flash(warning);
+                            cx.notify();
+                        });
+                    });
+                }
+
+                // Zero-polling global hotkey loop woken immediately by async-channel.
+                let hotkey_win = win_handle;
+                let hotkey_view = view.clone();
+                cx.spawn(async move |cx| {
+                    while let Ok(ev) = hotkey_rx.recv().await {
+                        match ev.action {
+                            GlobalHotkeyAction::ToggleWindow => {
+                                let hwnd = cx.update(|cx| hotkey_view.read(cx).hwnd);
+                                let Some(hwnd) = hwnd else {
+                                    continue;
+                                };
+                                // Toggle outside view.update so synchronous Win32 messages
+                                // cannot re-enter GPUI, and skip window.activate_window() so
+                                // GPUI 0.3 does not inject synthetic VK_MENU while Alt+L fires.
+                                match zpad_platform::windows_shell::toggle_window(hwnd) {
+                                    WindowToggleResult::Shown => {
+                                        cx.update(|cx| {
+                                            let _ = hotkey_win.update(cx, |_, window, cx| {
+                                                hotkey_view.update(cx, |ws, cx| {
+                                                    ws.reconcile_active_tab(window, cx);
+                                                    ws.focus_active_editor(window, cx);
+                                                });
+                                            });
+                                        });
+                                    }
+                                    WindowToggleResult::Hidden => {
+                                        cx.update(|cx| {
+                                            let _ = hotkey_win.update(cx, |_, window, cx| {
+                                                hotkey_view.update(cx, |ws, _cx| {
+                                                    ws.save_window_bounds(window);
+                                                });
+                                            });
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                })
+                .detach();
 
                 // One non-blocking silent update check shortly after launch in release builds.
                 if !cfg!(debug_assertions) {
