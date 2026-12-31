@@ -1546,7 +1546,7 @@ impl Workspace {
         if editor.read(cx).value().is_empty() {
             return;
         }
-        editor.update(cx, |s, cx| s.set_value("", window, cx));
+        editor.update(cx, |s, cx| s.replace_all("", window, cx));
         self.on_editor_changed(tab_id, cx);
         self.flash("Cleared tab content");
         cx.notify();
