@@ -139,6 +139,8 @@ pub enum ClosedTabRecord {
 }
 
 const MAX_CLOSED_TABS: usize = 20;
+pub const DEFAULT_WINDOW_W: f32 = 1080.0;
+pub const DEFAULT_WINDOW_H: f32 = 720.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaletteKind {
@@ -782,6 +784,26 @@ impl Workspace {
         self.settings = self.settings_store.get();
     }
 
+    pub fn hide_window_to_tray(&mut self, window: &Window) {
+        self.save_window_bounds(window);
+        if let Some(hwnd) = self.hwnd {
+            zpad_platform::windows_shell::hide_window(hwnd);
+        }
+    }
+
+    pub fn reset_window_bounds(&mut self, window: &Window) {
+        let _ = self.settings_store.update(|s| s.window_bounds = None);
+        self.settings = self.settings_store.get();
+        if let Some(hwnd) = self.hwnd {
+            zpad_platform::windows_shell::reset_window_rect(
+                hwnd,
+                DEFAULT_WINDOW_W,
+                DEFAULT_WINDOW_H,
+                window.scale_factor(),
+            );
+        }
+    }
+
     pub fn new_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let meta = TabMeta::new_internal(now_ms());
         let id = meta.id;
@@ -1390,17 +1412,18 @@ impl Workspace {
         }
     }
 
-    /// Safely closes a tab: refuses to silently drop a conflicted or failed-flush file-backed tab!
-    pub fn close_tab(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+    /// Attempts to close a single tab safely without spawning a replacement empty note.
+    /// Returns `true` if the tab was closed, or `false` if refused (conflict / failed flush).
+    fn try_close_tab(&mut self, id: TabId, cx: &mut Context<Self>) -> bool {
         let Some(pos) = self.tabs.iter().position(|t| t.meta.id == id) else {
-            return;
+            return false;
         };
         if self.tabs[pos].meta.is_file_backed() {
             if self.tabs[pos].conflict {
                 self.active_tab_id = Some(id);
                 self.flash("Resolve conflict before closing (Keep mine / Reload / Save As)");
                 cx.notify();
-                return;
+                return false;
             }
             if self.tabs[pos].meta.is_dirty && self.tabs[pos].meta.can_save_in_place() {
                 let (Some(path), Some(enc), Some(eol)) = (
@@ -1411,7 +1434,7 @@ impl Workspace {
                     self.active_tab_id = Some(id);
                     self.flash("Save failed — incomplete file metadata, tab kept open");
                     cx.notify();
-                    return;
+                    return false;
                 };
                 let observed = file_mtime_ms(&path);
                 if zpad_core::compute_freshness(
@@ -1425,14 +1448,14 @@ impl Workspace {
                     self.active_tab_id = Some(id);
                     self.flash("File changed on disk — resolve conflict before closing");
                     cx.notify();
-                    return;
+                    return false;
                 }
                 let text = self.tabs[pos].editor.read(cx).value().to_string();
                 if let Err(e) = write_file_encoded(&path, &text, enc, eol) {
                     self.active_tab_id = Some(id);
                     self.flash(format!("Save failed — tab kept open: {e}"));
                     cx.notify();
-                    return;
+                    return false;
                 }
             }
             if let Some(path) = self.tabs[pos].meta.file_path.clone() {
@@ -1447,7 +1470,14 @@ impl Workspace {
             self.tabs[pos].meta.closed_at = Some(now_ms());
             self.push_closed_tab(ClosedTabRecord::Internal(id));
         }
+        true
+    }
 
+    /// Safely closes a tab: refuses to silently drop a conflicted or failed-flush file-backed tab!
+    pub fn close_tab(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.try_close_tab(id, cx) {
+            return;
+        }
         if self.active_tab_id == Some(id) {
             self.active_tab_id = self.open_tabs().first().map(|t| t.meta.id);
         }
@@ -1459,6 +1489,67 @@ impl Workspace {
             self.focus_active_editor(window, cx);
             cx.notify();
         }
+    }
+
+    /// Closes all open tabs regardless of pin status (still refusing conflicted / failed-flush
+    /// file-backed tabs) and ensures at least one empty note remains open.
+    pub fn close_all_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ids: Vec<TabId> = self.open_tabs().into_iter().map(|t| t.meta.id).collect();
+        if ids.is_empty() {
+            self.new_note(window, cx);
+            return;
+        }
+        let mut blocked = 0usize;
+        for id in ids {
+            if !self.try_close_tab(id, cx) {
+                blocked += 1;
+            }
+        }
+        if self.open_tabs().is_empty() {
+            self.active_tab_id = None;
+            self.new_note(window, cx);
+            if blocked == 0 {
+                self.flash("Closed all tabs");
+                cx.notify();
+            }
+        } else {
+            if self
+                .active_tab_id
+                .is_none_or(|aid| !self.open_tabs().iter().any(|t| t.meta.id == aid))
+            {
+                self.active_tab_id = self.open_tabs().first().map(|t| t.meta.id);
+            }
+            self.scroll_to_active_tab();
+            self.persist_index();
+            self.focus_active_editor(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn select_tab_by_index(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.open_tabs().get(index).map(|t| t.meta.id) {
+            self.select_tab(id, window, cx);
+        }
+    }
+
+    pub fn clear_active_content(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        if tab.meta.decoded_lossy {
+            self.flash("Lossy file is read-only — use Save As (F12)");
+            cx.notify();
+            return;
+        }
+        let tab_id = tab.meta.id;
+        let editor = tab.editor.clone();
+        if editor.read(cx).value().is_empty() {
+            return;
+        }
+        editor.update(cx, |s, cx| s.set_value("", window, cx));
+        self.on_editor_changed(tab_id, cx);
+        self.flash("Cleared tab content");
+        cx.notify();
     }
 
     fn push_closed_tab(&mut self, record: ClosedTabRecord) {
@@ -1721,6 +1812,34 @@ impl Workspace {
         self.flush_debounced_now(cx);
         self.focus_active_editor(window, cx);
         self.flash("Restored note from Trash Bin");
+        cx.notify();
+    }
+
+    pub fn delete_selected_bin_entry(&mut self, cx: &mut Context<Self>) {
+        if self.palette != Some(PaletteKind::Bin) {
+            return;
+        }
+        let items = self.filtered_palette_items(cx);
+        let Some(item) = items.get(self.palette_selected) else {
+            return;
+        };
+        let Ok(uuid) = uuid::Uuid::parse_str(&item.id) else {
+            return;
+        };
+        let id = TabId(uuid);
+        let Some(idx) = self.bin_entries.iter().position(|e| e.id == id) else {
+            return;
+        };
+        let title = self.bin_entries[idx].display_title();
+        self.bin_entries.remove(idx);
+        let _ = self.store.delete_bin_entry(id);
+        let new_len = self.filtered_palette_items(cx).len();
+        self.palette_selected = if new_len == 0 {
+            0
+        } else {
+            self.palette_selected.min(new_len - 1)
+        };
+        self.flash(format!("Permanently deleted \"{title}\""));
         cx.notify();
     }
 
@@ -2067,7 +2186,11 @@ impl Workspace {
         Theme::update(cx, |theme| {
             theme.mono_font_size = px(font_size);
         });
-        self.flash(format!("Font size: {:.1}px", self.settings.font_size));
+        self.flash(if reset {
+            format!("Font size: {:.1}px · window reset", self.settings.font_size)
+        } else {
+            format!("Font size: {:.1}px", self.settings.font_size)
+        });
         cx.notify();
     }
 
@@ -2259,14 +2382,17 @@ impl Workspace {
                     ("replace", "editor: replace", "find and replace in current file", PaletteIcon::Search, Some("ctrl-h")),
                     ("goto_line", "editor: go to line", "jump to line or line:col", PaletteIcon::Lines, Some("ctrl-g")),
                     ("reopen_tab", "pane: reopen closed tab", "restore most recently closed tab", PaletteIcon::Recent, Some("ctrl-shift-t")),
-                    ("pin", "pane: toggle pin tab", "pin or unpin active tab", PaletteIcon::Pin, None),
+                    ("pin", "pane: toggle pin tab", "pin or unpin active tab", PaletteIcon::Pin, Some("ctrl-.")),
                     ("rename", "note: rename and tags", "edit note title and tags", PaletteIcon::Rename, Some("f2")),
                     ("close", "pane: close active item", "close the active tab", PaletteIcon::Close, Some("ctrl-w")),
                     ("close_others", "pane: close other items", "keep only active tab open", PaletteIcon::Close, None),
+                    ("close_all", "pane: close all items", "close all tabs including pinned", PaletteIcon::Close, Some("ctrl-shift-w")),
+                    ("clear_content", "editor: clear content", "empty active tab buffer", PaletteIcon::Trash, Some("ctrl-q")),
+                    ("copy_path", "file: copy path", "copy active file or note path", PaletteIcon::File, Some("ctrl-shift-c")),
                     ("delete", "note: move to trash bin", "3-day recoverable bin", PaletteIcon::Trash, Some("ctrl-shift-backspace")),
                     ("themes", "theme selector: toggle", "vercel dark vercel light one dark one light", PaletteIcon::Theme, None),
                     ("theme", "theme: cycle mode", "system dark light", PaletteIcon::Theme, None),
-                    ("wrap", "editor: toggle soft wrap", "wrap long lines inside viewport", PaletteIcon::Wrap, None),
+                    ("wrap", "editor: toggle soft wrap", "wrap long lines inside viewport", PaletteIcon::Wrap, Some("alt-z")),
                     ("numbers", "editor: toggle line numbers", "show or hide gutter", PaletteIcon::Lines, None),
                     ("whitespace", "editor: toggle invisibles", "show spaces and tab markers", PaletteIcon::Whitespace, None),
                     ("spell_check", "editor: toggle spell check", "underline misspelled words using os dictionary", PaletteIcon::SpellCheck, None),
@@ -2289,12 +2415,12 @@ impl Workspace {
                     ("reload", "file: reload from disk", "discard local edits and re-read", PaletteIcon::Reload, None),
                     ("zoom_in", "editor: increase font size", "zoom in editor", PaletteIcon::ZoomIn, Some("ctrl-=")),
                     ("zoom_out", "editor: decrease font size", "zoom out editor", PaletteIcon::ZoomOut, Some("ctrl--")),
-                    ("zoom_reset", "editor: reset font size", "restore default font size", PaletteIcon::ZoomReset, Some("ctrl-0")),
+                    ("zoom_reset", "editor: reset font size & window", "restore default font size and window bounds", PaletteIcon::ZoomReset, Some("ctrl-0")),
                     ("ui_zoom_in", "view: increase ui size", "zoom in title bar tab bar status bar chrome", PaletteIcon::ZoomIn, Some("ctrl-shift-=")),
                     ("ui_zoom_out", "view: decrease ui size", "zoom out title bar tab bar status bar chrome", PaletteIcon::ZoomOut, Some("ctrl-shift--")),
                     ("ui_zoom_reset", "view: reset ui size", "restore default ui chrome size", PaletteIcon::ZoomReset, Some("ctrl-shift-0")),
                     ("check_updates", "app: check for updates", "check github releases for a newer version", PaletteIcon::Reload, None),
-                    ("quit", "app: quit", "flush dirty files and exit", PaletteIcon::Quit, Some("ctrl-q")),
+                    ("quit", "app: quit", "flush dirty files and exit", PaletteIcon::Quit, None),
                 ];
                 cmds.iter()
                     .filter_map(|(id, label, sub, icon, sc)| {
@@ -2582,6 +2708,13 @@ impl Workspace {
                             self.close_other_tabs_except(id, window, cx);
                         }
                     }
+                    "close_all" => self.close_all_tabs(window, cx),
+                    "clear_content" => self.clear_active_content(window, cx),
+                    "copy_path" => {
+                        if let Some(id) = self.active_tab_id {
+                            self.copy_tab_path(id, cx);
+                        }
+                    }
                     "delete" => {
                         if let Some(id) = self.active_tab_id {
                             self.delete_to_bin(id, window, cx);
@@ -2611,7 +2744,10 @@ impl Workspace {
                     "reload" => self.reload_active_from_disk(window, cx),
                     "zoom_in" => self.adjust_zoom(1.0, false, cx),
                     "zoom_out" => self.adjust_zoom(-1.0, false, cx),
-                    "zoom_reset" => self.adjust_zoom(0.0, true, cx),
+                    "zoom_reset" => {
+                        self.adjust_zoom(0.0, true, cx);
+                        self.reset_window_bounds(window);
+                    }
                     "ui_zoom_in" => self.adjust_ui_zoom(1.0, false, cx),
                     "ui_zoom_out" => self.adjust_ui_zoom(-1.0, false, cx),
                     "ui_zoom_reset" => self.adjust_ui_zoom(0.0, true, cx),

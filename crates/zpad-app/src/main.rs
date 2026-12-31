@@ -74,11 +74,24 @@ fn bind_keys_with_overrides(cx: &mut App, overrides: &KeymapConfig) {
         KeyBinding::new("ctrl-s", SaveFile, None),
         KeyBinding::new("f12", SaveFileAs, None),
         KeyBinding::new("ctrl-w", CloseTab, None),
+        KeyBinding::new("ctrl-shift-w", CloseAllTabs, None),
         KeyBinding::new("ctrl-shift-t", ReopenClosedTab, None),
         KeyBinding::new("ctrl-g", GoToLine, None),
+        KeyBinding::new("ctrl-.", TogglePinTab, None),
+        KeyBinding::new("ctrl-shift-c", CopyTabPath, None),
+        KeyBinding::new("ctrl-1", SelectTab1, None),
+        KeyBinding::new("ctrl-2", SelectTab2, None),
+        KeyBinding::new("ctrl-3", SelectTab3, None),
+        KeyBinding::new("ctrl-4", SelectTab4, None),
+        KeyBinding::new("ctrl-5", SelectTab5, None),
+        KeyBinding::new("ctrl-6", SelectTab6, None),
+        KeyBinding::new("ctrl-7", SelectTab7, None),
+        KeyBinding::new("ctrl-8", SelectTab8, None),
+        KeyBinding::new("ctrl-9", SelectTab9, None),
         KeyBinding::new("ctrl-tab", NextTab, None),
         KeyBinding::new("ctrl-shift-tab", PrevTab, None),
         KeyBinding::new("ctrl-m", TogglePreview, None),
+        KeyBinding::new("alt-z", ToggleSoftWrap, None),
         KeyBinding::new("ctrl-f", ToggleFindBar, None),
         KeyBinding::new("ctrl-h", ToggleReplaceBar, None),
         KeyBinding::new("ctrl-p", ToggleNotesPalette, None),
@@ -96,8 +109,8 @@ fn bind_keys_with_overrides(cx: &mut App, overrides: &KeymapConfig) {
         KeyBinding::new("ctrl-shift-_", UiZoomOut, None),
         KeyBinding::new("ctrl-shift-0", UiZoomReset, None),
         KeyBinding::new("ctrl-shift-backspace", DeleteNoteToBin, None),
+        KeyBinding::new("ctrl-q", ClearActiveContent, None),
         KeyBinding::new("escape", Dismiss, None),
-        KeyBinding::new("ctrl-q", Quit, None),
         // Built-in gpui-kit editor actions (scoped to code editor context so
         // ordinary inputs and overlays keep their own navigation/editing keys).
         KeyBinding::new(
@@ -154,6 +167,11 @@ fn bind_keys_with_overrides(cx: &mut App, overrides: &KeymapConfig) {
             "save" => KeyBinding::new(chord, SaveFile, None),
             "save_as" => KeyBinding::new(chord, SaveFileAs, None),
             "close_tab" => KeyBinding::new(chord, CloseTab, None),
+            "close_all_tabs" => KeyBinding::new(chord, CloseAllTabs, None),
+            "clear_content" => KeyBinding::new(chord, ClearActiveContent, None),
+            "copy_tab_path" => KeyBinding::new(chord, CopyTabPath, None),
+            "toggle_pin" => KeyBinding::new(chord, TogglePinTab, None),
+            "toggle_soft_wrap" => KeyBinding::new(chord, ToggleSoftWrap, None),
             "toggle_preview" => KeyBinding::new(chord, TogglePreview, None),
             "notes_palette" => KeyBinding::new(chord, ToggleNotesPalette, None),
             "command_palette" => KeyBinding::new(chord, ToggleCommandPalette, None),
@@ -225,7 +243,11 @@ fn main() {
                         size: size(px(wb.w), px(wb.h)),
                     }
                 }
-                _ => Bounds::centered(None, size(px(1080.0), px(720.0)), cx),
+                _ => Bounds::centered(
+                    None,
+                    size(px(workspace::DEFAULT_WINDOW_W), px(workspace::DEFAULT_WINDOW_H)),
+                    cx,
+                ),
             };
 
             let options = WindowOptions {

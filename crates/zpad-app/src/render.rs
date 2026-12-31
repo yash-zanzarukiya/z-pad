@@ -474,7 +474,7 @@ fn build_app_menu_from_state(
                 .separator()
                 .item(PopupMenuItem::new("Zoom In").action(Box::new(ZoomIn)))
                 .item(PopupMenuItem::new("Zoom Out").action(Box::new(ZoomOut)))
-                .item(PopupMenuItem::new("Reset Editor Zoom").action(Box::new(ZoomReset)))
+                .item(PopupMenuItem::new("Reset Zoom & Window").action(Box::new(ZoomReset)))
                 .separator()
                 .item(PopupMenuItem::new("Increase UI Size").action(Box::new(UiZoomIn)))
                 .item(PopupMenuItem::new("Decrease UI Size").action(Box::new(UiZoomOut)))
@@ -592,6 +592,27 @@ fn bind_actions<E: InteractiveElement>(el: E, cx: &mut Context<Workspace>) -> E 
                 this.close_other_tabs_except(id, window, cx);
             }
         }))
+        .on_action(cx.listener(|this, _: &CloseAllTabs, window, cx| {
+            this.close_all_tabs(window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &ClearActiveContent, window, cx| {
+            this.clear_active_content(window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &CopyTabPath, _, cx| {
+            if let Some(id) = this.active_tab_id {
+                this.copy_tab_path(id, cx);
+                cx.notify();
+            }
+        }))
+        .on_action(cx.listener(|this, _: &SelectTab1, window, cx| this.select_tab_by_index(0, window, cx)))
+        .on_action(cx.listener(|this, _: &SelectTab2, window, cx| this.select_tab_by_index(1, window, cx)))
+        .on_action(cx.listener(|this, _: &SelectTab3, window, cx| this.select_tab_by_index(2, window, cx)))
+        .on_action(cx.listener(|this, _: &SelectTab4, window, cx| this.select_tab_by_index(3, window, cx)))
+        .on_action(cx.listener(|this, _: &SelectTab5, window, cx| this.select_tab_by_index(4, window, cx)))
+        .on_action(cx.listener(|this, _: &SelectTab6, window, cx| this.select_tab_by_index(5, window, cx)))
+        .on_action(cx.listener(|this, _: &SelectTab7, window, cx| this.select_tab_by_index(6, window, cx)))
+        .on_action(cx.listener(|this, _: &SelectTab8, window, cx| this.select_tab_by_index(7, window, cx)))
+        .on_action(cx.listener(|this, _: &SelectTab9, window, cx| this.select_tab_by_index(8, window, cx)))
         .on_action(cx.listener(|this, _: &TogglePinTab, _, cx| {
             if let Some(id) = this.active_tab_id {
                 this.toggle_pin(id);
@@ -645,7 +666,10 @@ fn bind_actions<E: InteractiveElement>(el: E, cx: &mut Context<Workspace>) -> E 
         .on_action(cx.listener(|this, _: &CycleTheme, window, cx| this.cycle_theme(window, cx)))
         .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.adjust_zoom(1.0, false, cx)))
         .on_action(cx.listener(|this, _: &ZoomOut, _, cx| this.adjust_zoom(-1.0, false, cx)))
-        .on_action(cx.listener(|this, _: &ZoomReset, _, cx| this.adjust_zoom(0.0, true, cx)))
+        .on_action(cx.listener(|this, _: &ZoomReset, window, cx| {
+            this.adjust_zoom(0.0, true, cx);
+            this.reset_window_bounds(window);
+        }))
         .on_action(cx.listener(|this, _: &UiZoomIn, _, cx| this.adjust_ui_zoom(1.0, false, cx)))
         .on_action(cx.listener(|this, _: &UiZoomOut, _, cx| this.adjust_ui_zoom(-1.0, false, cx)))
         .on_action(cx.listener(|this, _: &UiZoomReset, _, cx| this.adjust_ui_zoom(0.0, true, cx)))
@@ -663,6 +687,8 @@ fn bind_actions<E: InteractiveElement>(el: E, cx: &mut Context<Workspace>) -> E 
                 cx.notify();
             } else if this.find_open {
                 this.close_find_bar(window, cx);
+            } else {
+                this.hide_window_to_tray(window);
             }
         }))
         .on_action(cx.listener(|this, _: &Quit, window, cx| {
@@ -3909,6 +3935,16 @@ impl Workspace {
                                         }
                                         cx.notify();
                                     }
+                                    "delete"
+                                        if this.palette == Some(PaletteKind::Bin)
+                                            && !event.is_held
+                                            && !event.keystroke.modifiers.control
+                                            && !event.keystroke.modifiers.shift
+                                            && !event.keystroke.modifiers.alt =>
+                                    {
+                                        cx.stop_propagation();
+                                        this.delete_selected_bin_entry(cx);
+                                    }
                                     "escape" => {
                                         cx.stop_propagation();
                                         this.palette = None;
@@ -3954,7 +3990,11 @@ impl Workspace {
                                 .child(
                                     div()
                                         .font_family(mono_font)
-                                        .child("↑↓ move  ·  enter select  ·  esc"),
+                                        .child(if kind == PaletteKind::Bin {
+                                            "↑↓ move  ·  enter restore  ·  del delete  ·  esc"
+                                        } else {
+                                            "↑↓ move  ·  enter select  ·  esc"
+                                        }),
                                 ),
                         ),
                 )

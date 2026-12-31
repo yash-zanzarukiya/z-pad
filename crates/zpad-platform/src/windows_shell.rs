@@ -216,6 +216,65 @@ pub fn bring_to_front(hwnd_raw: isize) {
     }
 }
 
+/// Hides the window to the system tray.
+#[cfg(target_os = "windows")]
+pub fn hide_window(hwnd_raw: isize) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+
+    let hwnd = hwnd_raw as *mut core::ffi::c_void;
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn hide_window(_hwnd_raw: isize) {}
+
+/// Restores a maximized window and centers it at the given logical size on its current monitor.
+#[cfg(target_os = "windows")]
+pub fn reset_window_rect(hwnd_raw: isize, logical_w: f32, logical_h: f32, scale_factor: f32) {
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IsZoomed, SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow,
+    };
+
+    let hwnd = hwnd_raw as *mut core::ffi::c_void;
+    let sf = scale_factor.max(0.5);
+    unsafe {
+        if IsZoomed(hwnd) != 0 {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !hmon.is_null() && GetMonitorInfoW(hmon, &mut info) != 0 {
+            let work = info.rcWork;
+            let work_w = (work.right - work.left).max(320);
+            let work_h = (work.bottom - work.top).max(240);
+            let phys_w = (logical_w * sf).round().clamp(320.0, work_w as f32) as i32;
+            let phys_h = (logical_h * sf).round().clamp(240.0, work_h as f32) as i32;
+            let x = work.left + (work_w - phys_w) / 2;
+            let y = work.top + (work_h - phys_h) / 2;
+            let _ = SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                x,
+                y,
+                phys_w,
+                phys_h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn reset_window_rect(_hwnd_raw: isize, _logical_w: f32, _logical_h: f32, _scale_factor: f32) {}
+
 /// Creates a Windows system tray icon with Open / Quit menu entries and an optional PNG icon.
 /// Returns the `TrayIcon` handle, which must remain alive on the main UI thread.
 #[cfg(target_os = "windows")]
