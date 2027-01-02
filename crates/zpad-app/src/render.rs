@@ -5,9 +5,10 @@ use crate::zed_theme::ZedTokens;
 use gpui_kit::{
     Anchor, App, ClipboardItem, Context, Entity, ExternalPaths, FontWeight, HighlightStyle, Hsla,
     ImageSource, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    ParentElement, Render, Role, SharedString, SharedUri, StatefulInteractiveElement,
+    ParentElement, Render, Role, ScrollHandle, SharedString, SharedUri, StatefulInteractiveElement,
     StyleRefinement, Styled, TestSupportExt as _, WhiteSpace, Window, WindowControlArea,
     base::{
+        Scrollbar,
         input::Rope,
         text::{
             CodeBlock, MarkdownExtensions, MarkdownNode, MarkdownParseContext, MarkdownPlugin,
@@ -974,7 +975,7 @@ impl Render for Workspace {
         let find_bar = self.render_find_bar(s, tokens, cx);
         let banner = self.render_banners(s, tokens, cx);
         let update_banner = self.render_update_banner(s, tokens, cx);
-        let main_area = self.render_main_area(win_w, tokens, cx);
+        let main_area = self.render_main_area(win_w, tokens, window, cx);
         let status_bar = self.render_status_bar(win_w, s, tokens, cx);
         let overlay = self
             .render_close_confirm_overlay(s, tokens, cx)
@@ -3328,6 +3329,7 @@ impl Workspace {
         &self,
         win_w: f32,
         tokens: ZedTokens,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
         let Some(tab) = self.active_tab() else {
@@ -3404,14 +3406,20 @@ impl Workspace {
             let u = s;
             let rem_root = 16.0 * s;
             let body_size = 18.0 * u;
-            let max_measure = 684.0 * u;
-            let horizontal_pad = if win_w > max_measure + 80.0 * u {
-                ((win_w - max_measure) * 0.5).max(40.0 * u)
-            } else if win_w > 640.0 {
+            let max_measure = 820.0 * u;
+            let side_gutter = if win_w > 640.0 {
                 36.0 * u
             } else {
                 20.0 * u
             };
+            let scroll_handle = window
+                .use_keyed_state(
+                    ("md-preview-scroll", tab_id.0.as_u128() as u64),
+                    cx,
+                    |_, _| ScrollHandle::new(),
+                )
+                .read(cx)
+                .clone();
 
             let palette = PreviewPalette::for_theme(
                 self.settings.theme_preset,
@@ -3532,32 +3540,65 @@ impl Workspace {
             };
             return div()
                 .id(("md-preview", tab_id.0.as_u128() as u64))
+                .relative()
                 .size_full()
                 .bg(palette.canvas_bg)
                 .child(
-                    TextView::markdown(("md-view", tab_id.0.as_u128() as u64), markdown)
+                    // Scroll viewport spans the full preview width so wheel events
+                    // work over the blank side margins as well as the centered column.
+                    div()
+                        .id(("md-preview-viewport", tab_id.0.as_u128() as u64))
                         .size_full()
-                        .font_family(ui_font)
-                        .text_size(px(body_size))
-                        .line_height(relative(1.58))
-                        .text_color(palette.text)
-                        .selectable(true)
-                        .scrollable(true)
-                        .style(tv_style)
-                        .px(px(horizontal_pad))
-                        .pt(px(36.0 * u))
-                        .pb(px(64.0 * u))
-                        .markdown_extensions(MarkdownExtensions::default().frontmatter())
-                        .plugin(frontmatter_plugin)
-                        .plugin(code_block_plugin)
-                        .image_source(move |uri| resolve_markdown_image(base_dir.as_deref(), uri))
-                        .on_task_toggle(move |ev, window, cx| {
-                            let marker = ev.marker_range();
-                            let checked = ev.checked();
-                            entity.update(cx, |ws, cx| {
-                                ws.toggle_preview_task(tab_id, marker, checked, window, cx);
-                            });
-                        }),
+                        .overflow_y_scroll()
+                        .track_scroll(&scroll_handle)
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .child(
+                            div()
+                                .flex_none()
+                                .w_full()
+                                .max_w(px(max_measure))
+                                .px(px(side_gutter))
+                                .pt(px(36.0 * u))
+                                .pb(px(64.0 * u))
+                                .child(
+                                    TextView::markdown(
+                                        ("md-view", tab_id.0.as_u128() as u64),
+                                        markdown,
+                                    )
+                                    .w_full()
+                                    .font_family(ui_font)
+                                    .text_size(px(body_size))
+                                    .line_height(relative(1.58))
+                                    .text_color(palette.text)
+                                    .selectable(true)
+                                    .scrollable(false)
+                                    .style(tv_style)
+                                    .markdown_extensions(MarkdownExtensions::default().frontmatter())
+                                    .plugin(frontmatter_plugin)
+                                    .plugin(code_block_plugin)
+                                    .image_source(move |uri| {
+                                        resolve_markdown_image(base_dir.as_deref(), uri)
+                                    })
+                                    .on_task_toggle(move |ev, window, cx| {
+                                        let marker = ev.marker_range();
+                                        let checked = ev.checked();
+                                        entity.update(cx, |ws, cx| {
+                                            ws.toggle_preview_task(
+                                                tab_id, marker, checked, window, cx,
+                                            );
+                                        });
+                                    }),
+                                ),
+                        ),
+                )
+                .child(
+                    div().absolute().inset_0().child(
+                        Scrollbar::vertical(&scroll_handle)
+                            .id(("md-preview-scrollbar", tab_id.0.as_u128() as u64))
+                            .viewport_from_layout(),
+                    ),
                 )
                 .into_any_element();
         }
