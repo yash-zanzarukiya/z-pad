@@ -129,7 +129,7 @@ pub fn ensure_single_instance(startup_file: Option<&PathBuf>, tx: Sender<ShellEv
                         if let Some(ev) = parse_ipc_line(line) {
                             match ev {
                                 ShellEvent::OpenFile(p) => {
-                                    if p.is_file() {
+                                    if !p.is_dir() {
                                         let _ = tx.send(ShellEvent::OpenFile(p));
                                     }
                                 }

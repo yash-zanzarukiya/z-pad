@@ -1,0 +1,9 @@
+[package]
+name = "zp-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "zp"
+path = "src/main.rs"

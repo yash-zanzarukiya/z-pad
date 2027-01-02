@@ -11,25 +11,41 @@ pub enum OsTheme {
     Light,
 }
 
-/// Resolves the first existing file argument passed via CLI relative to `cwd`.
+/// Resolves the first file path argument (existing or non-existent, excluding
+/// flags and directories) passed via CLI relative to `cwd`.
 pub fn resolve_cli_file_arg<I, S>(args: I, cwd: Option<&Path>) -> Option<PathBuf>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<Path>,
 {
-    args.into_iter()
-        .skip(1)
-        .map(|arg| {
-            let p = arg.as_ref();
-            if p.is_absolute() {
-                p.to_path_buf()
-            } else if let Some(base) = cwd {
-                base.join(p)
-            } else {
-                p.to_path_buf()
+    let mut after_double_dash = false;
+    for arg in args.into_iter().skip(1) {
+        let p = arg.as_ref();
+        let raw = p.as_os_str();
+        if raw.is_empty() {
+            continue;
+        }
+        if !after_double_dash && let Some(s) = p.to_str() {
+            if s == "--" {
+                after_double_dash = true;
+                continue;
             }
-        })
-        .find(|p| p.is_file())
+            if s.starts_with('-') {
+                continue;
+            }
+        }
+        let resolved = if p.is_absolute() {
+            p.to_path_buf()
+        } else if let Some(base) = cwd {
+            base.join(p)
+        } else {
+            p.to_path_buf()
+        };
+        if !resolved.is_dir() {
+            return Some(resolved);
+        }
+    }
+    None
 }
 
 /// Detects the current OS light/dark theme preference without flashing a console window.
@@ -77,8 +93,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolve_cli_skips_missing_files() {
-        let missing = resolve_cli_file_arg(["z-pad.exe", "definitely-does-not-exist-12345.md"], None);
-        assert!(missing.is_none());
+    fn resolve_cli_accepts_nonexistent_files_and_skips_flags_and_dirs() {
+        let cwd = std::env::temp_dir();
+        let target = "zpad-nonexistent-cli-test-12345.md";
+        let resolved = resolve_cli_file_arg(["zp.exe", "--flag", target], Some(&cwd));
+        assert_eq!(resolved, Some(cwd.join(target)));
+
+        let dir_only = resolve_cli_file_arg(["zp.exe", &cwd.to_string_lossy()], Some(&cwd));
+        assert!(dir_only.is_none());
+
+        let dash_file = resolve_cli_file_arg(["zp.exe", "--", "-notes.md"], Some(&cwd));
+        assert_eq!(dash_file, Some(cwd.join("-notes.md")));
     }
 }

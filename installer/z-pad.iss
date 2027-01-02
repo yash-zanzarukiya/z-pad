@@ -9,6 +9,7 @@
 #define AppName "Z Pad"
 #define AppPublisher "Yash Zanzarukiya"
 #define AppExeName "z-pad.exe"
+#define CliExeName "zp.exe"
 #define AppDescription "Fast native note taker and single-file editor"
 
 [Setup]
@@ -32,6 +33,7 @@ Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
 ChangesAssociations=yes
+ChangesEnvironment=yes
 AppMutex=Local\ZPadGPUI_SingleInstance_v2
 CloseApplications=yes
 CloseApplicationsFilter={#AppExeName}
@@ -49,20 +51,22 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "fileassoc"; Description: "Register {#AppName} for .md, .markdown, and .txt (Open with && Default apps)"; GroupDescription: "File integration:"
 Name: "contextmenu"; Description: "Add ""Open with {#AppName}"" to Explorer right-click menu"; GroupDescription: "File integration:"
+Name: "addtopath"; Description: "Add ""zp"" CLI command to user PATH"; GroupDescription: "File integration:"
 Name: "autostart"; Description: "Launch {#AppName} when Windows starts"; GroupDescription: "Additional options:"; Flags: unchecked
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "Additional options:"; Flags: unchecked
 
 [Files]
 Source: "..\target\release\{#AppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\{#CliExeName}"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Comment: "{#AppDescription}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Comment: "{#AppDescription}"; Tasks: desktopicon
 
 [Registry]
-; App Paths & Applications registration (enables Win+R "z-pad" and Open With metadata)
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#AppExeName}"; ValueType: string; ValueName: ""; ValueData: "{app}\{#AppExeName}"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#AppExeName}"; ValueType: string; ValueName: "Path"; ValueData: "{app}"
+; App Paths & Applications registration (enables Win+R "zp" and Open With metadata)
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#CliExeName}"; ValueType: string; ValueName: ""; ValueData: "{app}\{#CliExeName}"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#CliExeName}"; ValueType: string; ValueName: "Path"; ValueData: "{app}"
 Root: HKCU; Subkey: "Software\Classes\Applications\{#AppExeName}"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "{#AppName}"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\Applications\{#AppExeName}\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#AppExeName},0"
 Root: HKCU; Subkey: "Software\Classes\Applications\{#AppExeName}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}"" ""%1"""
@@ -113,10 +117,65 @@ end;
 
 // Always remove any legacy HKCU Run\ZPad startup entry on uninstall, even if
 // the user upgraded from an older build that registered it outside Inno Setup.
+function NeedsAddPath(Param: string): Boolean;
+var
+  OrigPath: string;
+begin
+  if not RegQueryStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', OrigPath) then
+  begin
+    Result := True;
+    exit;
+  end;
+  Result := Pos(';' + Lowercase(Param) + ';', ';' + Lowercase(OrigPath) + ';') = 0;
+end;
+
+procedure AddToUserPath(Dir: string);
+var
+  OrigPath: string;
+begin
+  if not NeedsAddPath(Dir) then exit;
+  if not RegQueryStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', OrigPath) then
+    OrigPath := '';
+  if (OrigPath <> '') and (OrigPath[Length(OrigPath)] <> ';') then
+    OrigPath := OrigPath + ';';
+  RegWriteExpandStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', OrigPath + Dir);
+end;
+
+procedure RemoveFromUserPath(Dir: string);
+var
+  OrigPath, Target, Padded: string;
+  P: Integer;
+begin
+  if not RegQueryStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', OrigPath) then exit;
+  Target := ';' + Lowercase(Dir) + ';';
+  Padded := ';' + OrigPath + ';';
+  P := Pos(Target, Lowercase(Padded));
+  while P > 0 do
+  begin
+    Delete(Padded, P, Length(Target) - 1);
+    P := Pos(Target, Lowercase(Padded));
+  end;
+  if (Length(Padded) >= 1) and (Padded[1] = ';') then Delete(Padded, 1, 1);
+  if (Length(Padded) >= 1) and (Padded[Length(Padded)] = ';') then Delete(Padded, Length(Padded), 1);
+  RegWriteExpandStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', Padded);
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if (CurStep = ssPostInstall) then
+  begin
+    // Remove legacy z-pad.exe App Path alias so "zp" is the sole CLI command.
+    RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\App Paths\z-pad.exe');
+    if WizardIsTaskSelected('addtopath') then
+      AddToUserPath(ExpandConstant('{app}'));
+  end;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usUninstall then
   begin
     RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'ZPad');
+    RemoveFromUserPath(ExpandConstant('{app}'));
   end;
 end;

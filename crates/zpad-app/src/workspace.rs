@@ -188,14 +188,24 @@ pub enum PaletteIcon {
 }
 
 #[derive(Clone, Debug)]
-pub struct QuitIssue {
-    pub title: String,
-    pub reason: String,
+pub enum CloseConfirmAction {
+    CloseTabs(Vec<TabId>),
+    Quit,
+    InstallUpdate(PathBuf),
 }
 
 #[derive(Clone, Debug)]
-pub struct QuitConfirmState {
-    pub issues: Vec<QuitIssue>,
+pub struct UnsavedTabItem {
+    pub tab_id: TabId,
+    pub title: String,
+    pub reason: String,
+    pub can_save: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct CloseConfirmState {
+    pub action: CloseConfirmAction,
+    pub items: Vec<UnsavedTabItem>,
 }
 
 #[derive(Debug, Clone)]
@@ -279,7 +289,7 @@ pub struct Workspace {
     pub bin_entries: Vec<BinEntry>,
 
     pub palette: Option<PaletteKind>,
-    pub quit_confirm: Option<QuitConfirmState>,
+    pub close_confirm: Option<CloseConfirmState>,
     pub update_tx: std::sync::mpsc::Sender<UpdateEvent>,
     pub update_state: UpdateState,
     pub update_dismissed: bool,
@@ -481,7 +491,7 @@ impl Workspace {
             closed_tabs: Vec::new(),
             bin_entries,
             palette: None,
-            quit_confirm: None,
+            close_confirm: None,
             update_tx,
             update_state: UpdateState::Idle,
             update_dismissed: false,
@@ -549,9 +559,10 @@ impl Workspace {
                             _sub: sub,
                         });
                     }
-                    Err(_) => {
+                    Err(err) => {
                         let cached = ws.store.load_tab_content(meta.id);
                         let lang = meta.effective_language();
+                        let never_saved = meta.synced_mtime.is_none() && !path.exists();
                         let (editor, spell_decorations, sub) = create_editor_state(
                             &cached,
                             lang,
@@ -562,15 +573,28 @@ impl Workspace {
                             window,
                             cx,
                         );
+                        if !never_saved && ws.status_flash.is_none() {
+                            ws.status_flash = Some(format!("Open failed: {err}"));
+                        }
+                        let (pristine, saved_enc, saved_eol, stale) = if never_saved {
+                            (
+                                Some(String::new()),
+                                meta.file_encoding,
+                                meta.file_eol,
+                                false,
+                            )
+                        } else {
+                            (None, None, None, true)
+                        };
                         ws.tabs.push(OpenTab {
                             meta,
                             editor,
                             spell_decorations,
-                            pristine_content: None,
-                            saved_encoding: None,
-                            saved_eol: None,
+                            pristine_content: pristine,
+                            saved_encoding: saved_enc,
+                            saved_eol,
                             conflict: false,
-                            stale: true,
+                            stale,
                             content_dirty_disk: false,
                             _sub: sub,
                         });
@@ -866,7 +890,7 @@ impl Workspace {
 
     pub fn open_file_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let path = normalize_file_path(path);
-        if !path.is_file() {
+        if path.is_dir() {
             self.flash(format!(
                 "Open failed: not a file ({})",
                 compact_display_path(&path)
@@ -888,6 +912,60 @@ impl Workspace {
             self.reconcile_active_tab(window, cx);
             self.scroll_to_active_tab();
             self.persist_index();
+            self.focus_active_editor(window, cx);
+            cx.notify();
+            return;
+        }
+
+        if !path.exists() {
+            let default_eol = if cfg!(target_os = "windows") {
+                FileEol::Crlf
+            } else {
+                FileEol::Lf
+            };
+            let mut meta = TabMeta::new_file_backed(
+                path.clone(),
+                FileEncoding::Utf8,
+                default_eol,
+                false,
+                None,
+                now_ms(),
+            );
+            let lang = meta.effective_language();
+            meta.language = Some(lang);
+            let id = meta.id;
+            let (editor, spell_decorations, sub) = create_editor_state(
+                "",
+                lang,
+                false,
+                &self.settings,
+                &self.spell_checker,
+                id,
+                window,
+                cx,
+            );
+            self.tabs.push(OpenTab {
+                meta,
+                editor,
+                spell_decorations,
+                pristine_content: Some(String::new()),
+                saved_encoding: Some(FileEncoding::Utf8),
+                saved_eol: Some(default_eol),
+                conflict: false,
+                stale: false,
+                content_dirty_disk: true,
+                _sub: sub,
+            });
+            self.active_tab_id = Some(id);
+            self.palette = None;
+            self.scroll_to_active_tab();
+            self.flash(format!(
+                "New file: {} (Ctrl+S to save)",
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("file")
+            ));
+            self.flush_debounced_now(cx);
             self.focus_active_editor(window, cx);
             cx.notify();
             return;
@@ -940,9 +1018,84 @@ impl Workspace {
                 self.flush_debounced_now(cx);
                 self.focus_active_editor(window, cx);
             }
-            Err(e) => self.flash(format!("Open failed: {e}")),
+            Err(e) => {
+                let msg = match e {
+                    zpad_core::FileIoError::BinaryFile { path } => format!(
+                        "Cannot open {}: binary file",
+                        path.file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("file")
+                    ),
+                    zpad_core::FileIoError::FileTooLarge {
+                        path,
+                        size_bytes,
+                        max_bytes,
+                    } => {
+                        let name = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("file");
+                        let size_mb = size_bytes as f64 / (1024.0 * 1024.0);
+                        let max_mb = max_bytes as f64 / (1024.0 * 1024.0);
+                        format!("Cannot open {name}: {size_mb:.1} MB exceeds {max_mb:.0} MB limit")
+                    }
+                    other => format!("Open failed: {other}"),
+                };
+                self.flash(msg);
+            }
         }
         cx.notify();
+    }
+
+    /// Saves a specific file-backed tab with an mtime conflict guard.
+    /// Returns `Ok(lossy)` when saved, or `Err(reason)` when blocked or failed.
+    fn save_tab_in_place(&mut self, tab_id: TabId, cx: &gpui_kit::App) -> Result<bool, String> {
+        let Some(pos) = self.tabs.iter().position(|t| t.meta.id == tab_id) else {
+            return Err("Tab not found".to_string());
+        };
+        if !self.tabs[pos].meta.can_save_in_place() {
+            return Err("Read-only / lossy file — use Save As (F12)".to_string());
+        }
+        let (Some(path), Some(encoding), Some(eol)) = (
+            self.tabs[pos].meta.file_path.clone(),
+            self.tabs[pos].meta.file_encoding,
+            self.tabs[pos].meta.file_eol,
+        ) else {
+            return Err("Incomplete file metadata — use Save As (F12)".to_string());
+        };
+
+        let observed = file_mtime_ms(&path);
+        match (self.tabs[pos].meta.synced_mtime, observed) {
+            (Some(synced), Some(disk)) if disk != synced => {
+                self.tabs[pos].conflict = true;
+                self.tabs[pos].stale = true;
+                return Err("File changed on disk — resolve conflict above".to_string());
+            }
+            (None, Some(_)) => {
+                self.tabs[pos].conflict = true;
+                self.tabs[pos].stale = true;
+                return Err("File created on disk — resolve conflict above".to_string());
+            }
+            _ => {}
+        }
+
+        let text = self.tabs[pos].editor.read(cx).value().to_string();
+        match write_file_encoded(&path, &text, encoding, eol) {
+            Ok(res) => {
+                let t = &mut self.tabs[pos];
+                t.meta.synced_mtime = res.mtime;
+                t.meta.is_dirty = false;
+                t.saved_encoding = Some(encoding);
+                t.saved_eol = Some(eol);
+                t.conflict = false;
+                t.stale = false;
+                t.pristine_content = Some(text);
+                t.content_dirty_disk = false;
+                let _ = self.store.delete_tab_content(tab_id);
+                Ok(res.lossy)
+            }
+            Err(e) => Err(format!("Save failed: {e}")),
+        }
     }
 
     pub fn save_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -951,46 +1104,30 @@ impl Workspace {
             self.save_active_as(window, cx);
             return;
         }
-        if !tab.meta.can_save_in_place() {
-            self.flash("Read-only / lossy file — use Save As (F12)");
-            cx.notify();
-            return;
-        }
-        let (Some(path), Some(encoding), Some(eol)) = (
-            tab.meta.file_path.clone(),
-            tab.meta.file_encoding,
-            tab.meta.file_eol,
-        ) else {
-            self.flash("Save failed: incomplete file metadata — use Save As (F12)");
-            cx.notify();
-            return;
-        };
-        let text = tab.editor.read(cx).value().to_string();
+        let tab_id = tab.meta.id;
+        let path_name = tab
+            .meta
+            .file_path
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_string();
 
-        match write_file_encoded(&path, &text, encoding, eol) {
-            Ok(res) => {
-                if let Some(t) = self.active_tab_mut() {
-                    t.meta.synced_mtime = res.mtime;
-                    t.meta.is_dirty = false;
-                    t.saved_encoding = Some(encoding);
-                    t.saved_eol = Some(eol);
-                    t.conflict = false;
-                    t.stale = false;
-                    t.pristine_content = Some(text);
+        match self.save_tab_in_place(tab_id, cx) {
+            Ok(lossy) => {
+                if let Some(path) = self.active_tab().and_then(|t| t.meta.file_path.clone()) {
+                    let _ = self.settings_store.update(|s| s.push_recent_file(path));
+                    self.settings = self.settings_store.get();
                 }
                 self.persist_index();
-                if res.lossy {
+                if lossy {
                     self.flash("Saved with lossy character substitution (Windows-1252)");
                 } else {
-                    self.flash(format!(
-                        "Saved {}",
-                        path.file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("file")
-                    ));
+                    self.flash(format!("Saved {path_name}"));
                 }
             }
-            Err(e) => self.flash(format!("Save failed: {e}")),
+            Err(msg) => self.flash(msg),
         }
         cx.notify();
     }
@@ -1181,106 +1318,221 @@ impl Workspace {
         cx.notify();
     }
 
-    /// ADR-0005: Flush dirty file-backed tabs, skipping conflicted tabs safely.
-    /// Returns any conflicted or failed-flush tabs so callers can confirm before quitting.
-    pub fn flush_all_before_quit(&mut self, cx: &gpui_kit::App) -> Vec<QuitIssue> {
-        self.flush_debounced_now(cx);
-        let mut issues: Vec<QuitIssue> = Vec::new();
+    /// Probes all dirty/conflicted file-backed tabs (or a specified subset) without
+    /// silently writing any external file to disk.
+    fn collect_unsaved_file_items(
+        &mut self,
+        only_ids: Option<&[TabId]>,
+        cx: &gpui_kit::App,
+    ) -> Vec<UnsavedTabItem> {
+        let mut items = Vec::new();
         for tab in &mut self.tabs {
             if !tab.meta.is_file_backed() {
                 continue;
             }
-            if tab.conflict {
-                issues.push(QuitIssue {
-                    title: tab.display_title(cx),
-                    reason: "Changed on disk (conflict)".to_string(),
-                });
-                continue;
-            }
-            if !tab.meta.is_dirty || !tab.meta.can_save_in_place() {
-                continue;
-            }
-            let (Some(path), Some(enc), Some(eol)) = (
-                tab.meta.file_path.clone(),
-                tab.meta.file_encoding,
-                tab.meta.file_eol,
-            ) else {
-                issues.push(QuitIssue {
-                    title: tab.display_title(cx),
-                    reason: "Incomplete file metadata".to_string(),
-                });
-                continue;
-            };
-            let observed = file_mtime_ms(&path);
-            if zpad_core::compute_freshness(tab.meta.is_dirty, tab.meta.synced_mtime, observed)
-                == Freshness::Conflict
+            if let Some(ids) = only_ids
+                && !ids.contains(&tab.meta.id)
             {
-                tab.conflict = true;
-                tab.stale = true;
-                issues.push(QuitIssue {
-                    title: tab.display_title(cx),
-                    reason: "Changed on disk (conflict)".to_string(),
-                });
                 continue;
             }
-            let text = tab.editor.read(cx).value().to_string();
-            match write_file_encoded(&path, &text, enc, eol) {
-                Ok(res) => {
-                    tab.meta.synced_mtime = res.mtime;
-                    tab.meta.is_dirty = false;
-                    tab.saved_encoding = Some(enc);
-                    tab.saved_eol = Some(eol);
-                    tab.pristine_content = Some(text);
-                    tab.stale = false;
-                    tab.conflict = false;
+            if !tab.conflict && !tab.meta.is_dirty {
+                continue;
+            }
+            if let Some(path) = tab.meta.file_path.as_deref() {
+                let observed = file_mtime_ms(path);
+                let disk_conflict = match (tab.meta.synced_mtime, observed) {
+                    (Some(synced), Some(disk)) => disk != synced,
+                    (None, Some(_)) => true,
+                    _ => false,
+                };
+                if disk_conflict {
+                    tab.conflict = true;
+                    tab.stale = true;
                 }
-                Err(e) => {
-                    issues.push(QuitIssue {
-                        title: tab.display_title(cx),
-                        reason: format!("Save failed: {e}"),
-                    });
+            }
+            let (reason, can_save) = if tab.conflict {
+                ("Changed on disk (conflict — resolve before saving)".to_string(), false)
+            } else if tab.meta.decoded_lossy {
+                ("Read-only lossy decode (use Save As)".to_string(), false)
+            } else if !tab.meta.can_save_in_place() {
+                ("Incomplete file metadata (use Save As)".to_string(), false)
+            } else {
+                ("Unsaved changes".to_string(), true)
+            };
+            items.push(UnsavedTabItem {
+                tab_id: tab.meta.id,
+                title: tab.display_title(cx),
+                reason,
+                can_save,
+            });
+        }
+        items
+    }
+
+    fn finish_close_action(&mut self, action: CloseConfirmAction, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            CloseConfirmAction::CloseTabs(_) => {
+                if self
+                    .active_tab_id
+                    .is_none_or(|aid| !self.open_tabs().iter().any(|t| t.meta.id == aid))
+                {
+                    self.active_tab_id = self.open_tabs().first().map(|t| t.meta.id);
+                }
+                if self.open_tabs().is_empty() {
+                    self.new_note(window, cx);
+                } else {
+                    self.scroll_to_active_tab();
+                    self.persist_index();
+                    self.focus_active_editor(window, cx);
+                    cx.notify();
+                }
+            }
+            CloseConfirmAction::Quit => {
+                self.save_window_bounds(window);
+                self.persist_index();
+                cx.quit();
+            }
+            CloseConfirmAction::InstallUpdate(path) => {
+                self.save_window_bounds(window);
+                self.persist_index();
+                match zpad_platform::updater::launch_silent_installer(&path) {
+                    Ok(()) => cx.quit(),
+                    Err(e) => {
+                        self.flash(format!("Could not launch updater: {e}"));
+                        cx.notify();
+                    }
                 }
             }
         }
-        self.persist_index();
-        issues
     }
 
-    /// Attempts a clean quit. Returns `true` when safe to call `cx.quit()`,
-    /// or `false` when conflicted/failed-flush tabs require user confirmation.
+    /// Persists internal notes and checks for unsaved/conflicted file-backed tabs.
+    /// Returns `true` when safe to quit immediately, or `false` when confirmation is shown.
     pub fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.save_window_bounds(window);
-        let issues = self.flush_all_before_quit(cx);
-        if issues.is_empty() {
+        self.flush_debounced_now(cx);
+        let items = self.collect_unsaved_file_items(None, cx);
+        if items.is_empty() {
             true
         } else {
             self.palette = None;
-            self.quit_confirm = Some(QuitConfirmState { issues });
+            self.close_confirm = Some(CloseConfirmState {
+                action: CloseConfirmAction::Quit,
+                items,
+            });
             cx.notify();
             false
         }
     }
 
-    pub fn cancel_quit_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.quit_confirm = None;
-        if let Some(id) = self
-            .tabs
-            .iter()
-            .find(|t| t.conflict)
-            .map(|t| t.meta.id)
+    pub fn cancel_close_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(target_id) = self
+            .close_confirm
+            .as_ref()
+            .and_then(|c| c.items.first().map(|i| i.tab_id))
+            && self.tabs.iter().any(|t| t.meta.id == target_id)
         {
-            self.active_tab_id = Some(id);
+            self.active_tab_id = Some(target_id);
             self.scroll_to_active_tab();
         }
+        self.close_confirm = None;
         self.focus_active_editor(window, cx);
         cx.notify();
     }
 
-    pub fn force_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.save_window_bounds(window);
+    pub fn confirm_discard_and_proceed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.close_confirm.take() else {
+            return;
+        };
+        match &state.action {
+            CloseConfirmAction::CloseTabs(ids) => {
+                for id in ids {
+                    self.force_close_tab(*id, cx);
+                }
+            }
+            CloseConfirmAction::Quit | CloseConfirmAction::InstallUpdate(_) => {
+                // Clear explicitly discarded non-conflicted file-backed edits so next launch
+                // loads the on-disk state; keep conflicted/blocked backups untouched.
+                for item in &state.items {
+                    if !item.can_save {
+                        continue;
+                    }
+                    let _ = self.store.delete_tab_content(item.tab_id);
+                    if let Some(pos) = self.tabs.iter().position(|t| t.meta.id == item.tab_id) {
+                        if self.tabs[pos].meta.synced_mtime.is_none()
+                            && self.tabs[pos]
+                                .meta
+                                .file_path
+                                .as_deref()
+                                .is_some_and(|p| !p.exists())
+                        {
+                            self.tabs.remove(pos);
+                        } else {
+                            self.tabs[pos].meta.is_dirty = false;
+                            self.tabs[pos].content_dirty_disk = false;
+                        }
+                    }
+                }
+            }
+        }
+        self.finish_close_action(state.action, window, cx);
+    }
+
+    pub fn confirm_save_and_proceed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.close_confirm.take() else {
+            return;
+        };
+        let mut remaining_items = Vec::new();
+        let mut remaining_ids = Vec::new();
+        let mut failed_any = false;
+        for item in state.items {
+            if !self.tabs.iter().any(|t| t.meta.id == item.tab_id) {
+                continue;
+            }
+            if !item.can_save {
+                remaining_ids.push(item.tab_id);
+                remaining_items.push(item);
+                continue;
+            }
+            match self.save_tab_in_place(item.tab_id, cx) {
+                Ok(_) => {
+                    if matches!(state.action, CloseConfirmAction::CloseTabs(_)) {
+                        self.force_close_tab(item.tab_id, cx);
+                    }
+                }
+                Err(reason) => {
+                    failed_any = true;
+                    remaining_ids.push(item.tab_id);
+                    remaining_items.push(UnsavedTabItem {
+                        tab_id: item.tab_id,
+                        title: item.title,
+                        reason,
+                        can_save: false,
+                    });
+                }
+            }
+        }
         self.persist_index();
-        self.quit_confirm = None;
-        cx.quit();
+        if remaining_items.is_empty() {
+            self.finish_close_action(state.action, window, cx);
+        } else {
+            if let Some(first) = remaining_items.first() {
+                self.active_tab_id = Some(first.tab_id);
+                self.scroll_to_active_tab();
+            }
+            let next_action = match state.action {
+                CloseConfirmAction::CloseTabs(_) => CloseConfirmAction::CloseTabs(remaining_ids),
+                other => other,
+            };
+            self.close_confirm = Some(CloseConfirmState {
+                action: next_action,
+                items: remaining_items,
+            });
+            if failed_any {
+                self.flash("Some files could not be saved — resolve above");
+            }
+            cx.notify();
+        }
     }
 
     pub fn check_for_updates(&mut self, manual: bool, cx: &mut Context<Self>) {
@@ -1382,8 +1634,17 @@ impl Workspace {
             UpdateState::ReadyToInstall { path, .. } => path.clone(),
             _ => return,
         };
-        // Never bypass conflict/failed-flush safety before running the silent installer.
-        if !self.request_quit(window, cx) {
+        // Never bypass unsaved/conflict safety before running the silent installer.
+        self.save_window_bounds(window);
+        self.flush_debounced_now(cx);
+        let items = self.collect_unsaved_file_items(None, cx);
+        if !items.is_empty() {
+            self.palette = None;
+            self.close_confirm = Some(CloseConfirmState {
+                action: CloseConfirmAction::InstallUpdate(path),
+                items,
+            });
+            cx.notify();
             return;
         }
         match zpad_platform::updater::launch_silent_installer(&path) {
@@ -1412,55 +1673,16 @@ impl Workspace {
         }
     }
 
-    /// Attempts to close a single tab safely without spawning a replacement empty note.
-    /// Returns `true` if the tab was closed, or `false` if refused (conflict / failed flush).
-    fn try_close_tab(&mut self, id: TabId, cx: &mut Context<Self>) -> bool {
+    /// Closes a tab without prompting or writing file-backed changes to disk.
+    fn force_close_tab(&mut self, id: TabId, cx: &mut Context<Self>) {
         let Some(pos) = self.tabs.iter().position(|t| t.meta.id == id) else {
-            return false;
+            return;
         };
         if self.tabs[pos].meta.is_file_backed() {
-            if self.tabs[pos].conflict {
-                self.active_tab_id = Some(id);
-                self.flash("Resolve conflict before closing (Keep mine / Reload / Save As)");
-                cx.notify();
-                return false;
-            }
-            if self.tabs[pos].meta.is_dirty && self.tabs[pos].meta.can_save_in_place() {
-                let (Some(path), Some(enc), Some(eol)) = (
-                    self.tabs[pos].meta.file_path.clone(),
-                    self.tabs[pos].meta.file_encoding,
-                    self.tabs[pos].meta.file_eol,
-                ) else {
-                    self.active_tab_id = Some(id);
-                    self.flash("Save failed — incomplete file metadata, tab kept open");
-                    cx.notify();
-                    return false;
-                };
-                let observed = file_mtime_ms(&path);
-                if zpad_core::compute_freshness(
-                    self.tabs[pos].meta.is_dirty,
-                    self.tabs[pos].meta.synced_mtime,
-                    observed,
-                ) == Freshness::Conflict
-                {
-                    self.tabs[pos].conflict = true;
-                    self.tabs[pos].stale = true;
-                    self.active_tab_id = Some(id);
-                    self.flash("File changed on disk — resolve conflict before closing");
-                    cx.notify();
-                    return false;
-                }
-                let text = self.tabs[pos].editor.read(cx).value().to_string();
-                if let Err(e) = write_file_encoded(&path, &text, enc, eol) {
-                    self.active_tab_id = Some(id);
-                    self.flash(format!("Save failed — tab kept open: {e}"));
-                    cx.notify();
-                    return false;
-                }
-            }
-            if let Some(path) = self.tabs[pos].meta.file_path.clone() {
-                let rec = ClosedTabRecord::File(path);
-                self.push_closed_tab(rec);
+            if let Some(path) = self.tabs[pos].meta.file_path.clone()
+                && path.is_file()
+            {
+                self.push_closed_tab(ClosedTabRecord::File(path));
             }
             let _ = self.store.delete_tab_content(id);
             self.tabs.remove(pos);
@@ -1470,60 +1692,55 @@ impl Workspace {
             self.tabs[pos].meta.closed_at = Some(now_ms());
             self.push_closed_tab(ClosedTabRecord::Internal(id));
         }
-        true
     }
 
-    /// Safely closes a tab: refuses to silently drop a conflicted or failed-flush file-backed tab!
-    pub fn close_tab(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.try_close_tab(id, cx) {
+    fn close_tabs_with_prompt(
+        &mut self,
+        ids: Vec<TabId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if ids.is_empty() {
             return;
         }
-        if self.active_tab_id == Some(id) {
-            self.active_tab_id = self.open_tabs().first().map(|t| t.meta.id);
+        let unsaved = self.collect_unsaved_file_items(Some(&ids), cx);
+        let unsaved_ids: Vec<TabId> = unsaved.iter().map(|i| i.tab_id).collect();
+        for id in ids {
+            if !unsaved_ids.contains(&id) {
+                self.force_close_tab(id, cx);
+            }
         }
-        if self.open_tabs().is_empty() {
-            self.new_note(window, cx);
-        } else {
-            self.scroll_to_active_tab();
+        if !unsaved.is_empty() {
+            if let Some(first) = unsaved.first() {
+                self.active_tab_id = Some(first.tab_id);
+                self.scroll_to_active_tab();
+            }
+            self.palette = None;
+            self.close_confirm = Some(CloseConfirmState {
+                action: CloseConfirmAction::CloseTabs(unsaved_ids),
+                items: unsaved,
+            });
             self.persist_index();
-            self.focus_active_editor(window, cx);
             cx.notify();
+            return;
         }
+        self.finish_close_action(CloseConfirmAction::CloseTabs(Vec::new()), window, cx);
     }
 
-    /// Closes all open tabs regardless of pin status (still refusing conflicted / failed-flush
-    /// file-backed tabs) and ensures at least one empty note remains open.
+    /// Safely closes a tab: prompts Save / Don't Save / Cancel for dirty or conflicted files.
+    pub fn close_tab(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_tabs_with_prompt(vec![id], window, cx);
+    }
+
+    /// Closes all open tabs regardless of pin status (prompting for dirty/conflicted files)
+    /// and ensures at least one empty note remains open.
     pub fn close_all_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ids: Vec<TabId> = self.open_tabs().into_iter().map(|t| t.meta.id).collect();
         if ids.is_empty() {
             self.new_note(window, cx);
             return;
         }
-        let mut blocked = 0usize;
-        for id in ids {
-            if !self.try_close_tab(id, cx) {
-                blocked += 1;
-            }
-        }
-        if self.open_tabs().is_empty() {
-            self.active_tab_id = None;
-            self.new_note(window, cx);
-            if blocked == 0 {
-                self.flash("Closed all tabs");
-                cx.notify();
-            }
-        } else {
-            if self
-                .active_tab_id
-                .is_none_or(|aid| !self.open_tabs().iter().any(|t| t.meta.id == aid))
-            {
-                self.active_tab_id = self.open_tabs().first().map(|t| t.meta.id);
-            }
-            self.scroll_to_active_tab();
-            self.persist_index();
-            self.focus_active_editor(window, cx);
-            cx.notify();
-        }
+        self.close_tabs_with_prompt(ids, window, cx);
     }
 
     pub fn select_tab_by_index(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -1631,9 +1848,7 @@ impl Workspace {
             .filter(|t| t.meta.id != keep_id && !t.meta.pinned)
             .map(|t| t.meta.id)
             .collect();
-        for id in ids {
-            self.close_tab(id, window, cx);
-        }
+        self.close_tabs_with_prompt(ids, window, cx);
     }
 
     pub fn close_right_tabs(
@@ -1650,11 +1865,12 @@ impl Workspace {
         let Some(idx) = open.iter().position(|(id, _)| *id == anchor_id) else {
             return;
         };
-        for (id, pinned) in open.into_iter().skip(idx + 1) {
-            if !pinned {
-                self.close_tab(id, window, cx);
-            }
-        }
+        let ids: Vec<TabId> = open
+            .into_iter()
+            .skip(idx + 1)
+            .filter_map(|(id, pinned)| (!pinned).then_some(id))
+            .collect();
+        self.close_tabs_with_prompt(ids, window, cx);
     }
 
     pub fn reorder_open_tab(&mut self, from_open_idx: usize, to_open_idx: usize) {

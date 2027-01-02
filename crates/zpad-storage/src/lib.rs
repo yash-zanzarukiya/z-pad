@@ -7,6 +7,7 @@ pub use app_store::{
 };
 pub use atomic::atomic_write;
 pub use file_ops::{
-    FileOpenResult, FileWriteResult, apply_eol, decode_bytes, detect_eol, encode_body,
-    file_mtime_ms, normalize_to_lf, read_file_encoded, write_file_encoded,
+    FileOpenResult, FileWriteResult, MAX_OPEN_FILE_BYTES, apply_eol, decode_bytes, detect_eol,
+    encode_body, file_mtime_ms, is_probably_binary, normalize_to_lf, read_file_encoded,
+    write_file_encoded,
 };

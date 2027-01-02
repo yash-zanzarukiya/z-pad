@@ -40,12 +40,12 @@ jobs:
       - name: Cache Cargo dependencies & target
         uses: Swatinem/rust-cache@v2
 
-      - name: Run core, storage, and platform tests
+      - name: Run core, storage, platform, and CLI tests
         # Skips zpad-app so release CI does not compile gpui-kit twice (debug + release).
-        run: cargo test -p zpad-core -p zpad-storage -p zpad-platform
+        run: cargo test -p zpad-core -p zpad-storage -p zpad-platform -p zp-cli
 
-      - name: Build release binary
-        run: cargo build --release -p zpad-app
+      - name: Build release binaries
+        run: cargo build --release -p zpad-app -p zp-cli
 
       - name: Ensure Inno Setup 6
         shell: pwsh

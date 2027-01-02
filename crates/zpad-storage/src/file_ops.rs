@@ -4,6 +4,20 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use zpad_core::{FileEncoding, FileEol, FileIoError};
 
+/// Maximum file size Z Pad will read into memory (20 MB).
+pub const MAX_OPEN_FILE_BYTES: u64 = 20 * 1024 * 1024;
+const BINARY_SNIFF_BYTES: usize = 8 * 1024;
+
+/// Returns `true` when `bytes` looks like a binary payload (contains a NUL byte
+/// within the leading sniff window and does not start with a UTF-16 BOM).
+pub fn is_probably_binary(bytes: &[u8]) -> bool {
+    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+        return false;
+    }
+    let sample_len = bytes.len().min(BINARY_SNIFF_BYTES);
+    bytes[..sample_len].contains(&0)
+}
+
 #[derive(Debug, Clone)]
 pub struct FileOpenResult {
     pub path: PathBuf,
@@ -125,14 +139,34 @@ pub fn file_mtime_ms(path: &Path) -> Option<u64> {
         .map(|d| d.as_millis() as u64)
 }
 
-/// Reads a file from disk with automatic encoding and line-ending detection.
+/// Reads a file from disk with size/binary guards, encoding, and line-ending detection.
 /// Text returned is normalized to `\n`.
 pub fn read_file_encoded(path: &Path) -> Result<FileOpenResult, FileIoError> {
-    let mtime = file_mtime_ms(path);
+    let meta = std::fs::metadata(path).map_err(|e| FileIoError::ReadFailed {
+        path: path.to_path_buf(),
+        reason: e.to_string(),
+    })?;
+    if meta.len() > MAX_OPEN_FILE_BYTES {
+        return Err(FileIoError::FileTooLarge {
+            path: path.to_path_buf(),
+            size_bytes: meta.len(),
+            max_bytes: MAX_OPEN_FILE_BYTES,
+        });
+    }
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64);
     let bytes = std::fs::read(path).map_err(|e| FileIoError::ReadFailed {
         path: path.to_path_buf(),
         reason: e.to_string(),
     })?;
+    if is_probably_binary(&bytes) {
+        return Err(FileIoError::BinaryFile {
+            path: path.to_path_buf(),
+        });
+    }
     let (decoded, encoding, lossy) = decode_bytes(&bytes);
     let eol = detect_eol(&decoded);
     let text = normalize_to_lf(&decoded);
@@ -241,6 +275,28 @@ mod tests {
         assert!(!opened.lossy);
         assert_eq!(opened.mtime, write.mtime);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn binary_detection_skips_utf16_bom_and_flags_nul_bytes() {
+        assert!(!is_probably_binary(b"hello\nworld\n"));
+        assert!(!is_probably_binary(&[0xFF, 0xFE, b'A', 0x00, b'B', 0x00]));
+        assert!(!is_probably_binary(&[0xFE, 0xFF, 0x00, b'A', 0x00, b'B']));
+        assert!(is_probably_binary(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"));
+        assert!(is_probably_binary(b"abc\x00def"));
+    }
+
+    #[test]
+    fn read_file_encoded_rejects_binary_files() {
+        let dir = std::env::temp_dir().join(format!("zpad-bin-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("blob.bin");
+        std::fs::write(&file, b"MZ\x90\x00\x03\x00").unwrap();
+        match read_file_encoded(&file) {
+            Err(FileIoError::BinaryFile { .. }) => {}
+            other => panic!("expected BinaryFile error, got {other:?}"),
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

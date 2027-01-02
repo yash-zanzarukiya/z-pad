@@ -4,6 +4,8 @@ use std::path::PathBuf;
 pub enum FileIoError {
     ReadFailed { path: PathBuf, reason: String },
     WriteFailed { path: PathBuf, reason: String },
+    FileTooLarge { path: PathBuf, size_bytes: u64, max_bytes: u64 },
+    BinaryFile { path: PathBuf },
     UnknownEncoding { label: String },
     UnknownEol { label: String },
 }
@@ -16,6 +18,22 @@ impl std::fmt::Display for FileIoError {
             }
             Self::WriteFailed { path, reason } => {
                 write!(f, "failed to write '{}': {reason}", path.display())
+            }
+            Self::FileTooLarge {
+                path,
+                size_bytes,
+                max_bytes,
+            } => {
+                let size_mb = *size_bytes as f64 / (1024.0 * 1024.0);
+                let max_mb = *max_bytes as f64 / (1024.0 * 1024.0);
+                write!(
+                    f,
+                    "'{}' is too large ({size_mb:.1} MB, max {max_mb:.0} MB)",
+                    path.display()
+                )
+            }
+            Self::BinaryFile { path } => {
+                write!(f, "'{}' appears to be a binary file", path.display())
             }
             Self::UnknownEncoding { label } => {
                 write!(f, "unknown encoding '{label}' — refusing to write")

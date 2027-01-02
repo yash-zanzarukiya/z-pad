@@ -977,7 +977,7 @@ impl Render for Workspace {
         let main_area = self.render_main_area(win_w, tokens, cx);
         let status_bar = self.render_status_bar(win_w, s, tokens, cx);
         let overlay = self
-            .render_quit_confirm_overlay(s, tokens, cx)
+            .render_close_confirm_overlay(s, tokens, cx)
             .or_else(|| self.render_palette_overlay(s, tokens, cx));
 
         root.when_some(title_bar, |el, tb| el.child(tb))
@@ -1306,8 +1306,8 @@ fn bind_actions<E: InteractiveElement>(el: E, cx: &mut Context<Workspace>) -> E 
             }
         }))
         .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
-            if this.quit_confirm.is_some() {
-                this.cancel_quit_confirm(window, cx);
+            if this.close_confirm.is_some() {
+                this.cancel_close_confirm(window, cx);
             } else if this.palette.is_some() {
                 this.palette = None;
                 this.focus_active_editor(window, cx);
@@ -1337,7 +1337,9 @@ fn render_logo_menu_button(
         .small()
         .w(px(btn_w))
         .h(px(btn_h))
-        .icon(zed_icon(icons::ZPAD_MARK, icon_sz, tokens.icon))
+        .p_0()
+        .cursor_pointer()
+        .child(zed_icon(icons::ZPAD_MARK, icon_sz, tokens.icon_muted))
         .tooltip("Z Pad Menu")
         .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, window, cx| {
             let snapshot = entity_menu.read(cx);
@@ -1515,7 +1517,7 @@ impl Workspace {
             .child(
                 // Left: Z logo menu (outside Drag area)
                 div().flex_shrink_0().flex().items_center().child(
-                    render_logo_menu_button(entity_menu, 28.0 * s, 26.0 * s, 16.5 * s, tokens),
+                    render_logo_menu_button(entity_menu, 28.0 * s, 26.0 * s, 15.0 * s, tokens),
                 ),
             )
             .child(
@@ -2082,7 +2084,7 @@ impl Workspace {
                         entity_menu,
                         28.0 * s,
                         28.0 * s,
-                        17.0 * s,
+                        15.5 * s,
                         tokens,
                     )),
             );
@@ -3821,19 +3823,39 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn render_quit_confirm_overlay(
+    fn render_close_confirm_overlay(
         &self,
         s: f32,
         tokens: ZedTokens,
         cx: &mut Context<Self>,
     ) -> Option<gpui_kit::AnyElement> {
-        let confirm = self.quit_confirm.as_ref()?;
-        let issue_count = confirm.issues.len();
-        let heading = if issue_count == 1 {
-            "1 file could not be saved safely"
-        } else {
-            "Some files could not be saved safely"
+        let confirm = self.close_confirm.as_ref()?;
+        let count = confirm.items.len();
+        let is_quit = !matches!(
+            confirm.action,
+            crate::workspace::CloseConfirmAction::CloseTabs(_)
+        );
+        let any_saveable = confirm.items.iter().any(|i| i.can_save);
+        let any_blocked = confirm.items.iter().any(|i| !i.can_save);
+        let heading = match (is_quit, count) {
+            (true, 1) => "Save changes before quitting?",
+            (true, _) => "Save changes to files before quitting?",
+            (false, 1) => "Save changes before closing?",
+            (false, _) => "Save changes to files before closing?",
         };
+        let subtitle = if any_blocked {
+            "Conflicted or read-only files cannot be overwritten automatically. External files remain untouched if you discard."
+        } else if is_quit {
+            "Your changes will be lost if you quit without saving."
+        } else {
+            "Your changes will be lost if you close without saving."
+        };
+        let discard_label = if is_quit {
+            "Don't Save & Quit"
+        } else {
+            "Don't Save"
+        };
+        let save_label = if count == 1 { "Save" } else { "Save All" };
 
         let mut list = div()
             .id("quit-confirm-list")
@@ -3843,16 +3865,21 @@ impl Workspace {
             .flex_col()
             .gap(px(6.0 * s));
 
-        for (ix, issue) in confirm.issues.iter().enumerate() {
+        for (ix, item) in confirm.items.iter().enumerate() {
+            let (bg, border, reason_color) = if item.can_save {
+                (tokens.warning_bg, tokens.warning_border, tokens.warning)
+            } else {
+                (tokens.error_bg, tokens.error_border, tokens.error)
+            };
             list = list.child(
                 div()
                     .id(("quit-issue", ix))
                     .px(px(10.0 * s))
                     .py(px(7.0 * s))
                     .rounded(px(5.0))
-                    .bg(tokens.error_bg)
+                    .bg(bg)
                     .border_1()
-                    .border_color(tokens.error_border)
+                    .border_color(border)
                     .flex()
                     .flex_col()
                     .gap(px(2.0 * s))
@@ -3862,14 +3889,14 @@ impl Workspace {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(tokens.text)
                             .truncate()
-                            .child(issue.title.clone()),
+                            .child(item.title.clone()),
                     )
                     .child(
                         div()
                             .text_size(px(11.5 * s))
-                            .text_color(tokens.error)
+                            .text_color(reason_color)
                             .truncate()
-                            .child(issue.reason.clone()),
+                            .child(item.reason.clone()),
                     ),
             );
         }
@@ -3884,7 +3911,7 @@ impl Workspace {
                 .justify_center()
                 .pt(px(96.0))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
-                    this.cancel_quit_confirm(window, cx);
+                    this.cancel_close_confirm(window, cx);
                 }))
                 .child(
                     div()
@@ -3905,7 +3932,7 @@ impl Workspace {
                         .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                             if event.keystroke.key.as_str() == "escape" {
                                 cx.stop_propagation();
-                                this.cancel_quit_confirm(window, cx);
+                                this.cancel_close_confirm(window, cx);
                             }
                         }))
                         .child(
@@ -3924,9 +3951,7 @@ impl Workspace {
                                     div()
                                         .text_size(px(12.5 * s))
                                         .text_color(tokens.text_muted)
-                                        .child(
-                                            "Your edits remain backed up inside Z Pad. External files will not be overwritten if you quit now.",
-                                        ),
+                                        .child(subtitle),
                                 ),
                         )
                         .child(list)
@@ -3942,18 +3967,29 @@ impl Workspace {
                                         .small()
                                         .label("Cancel")
                                         .on_click(cx.listener(|this, _, window, cx| {
-                                            this.cancel_quit_confirm(window, cx);
+                                            this.cancel_close_confirm(window, cx);
                                         })),
                                 )
                                 .child(
-                                    Button::new("qc-quit")
+                                    Button::new("qc-discard")
                                         .danger()
                                         .small()
-                                        .label("Quit Anyway")
+                                        .label(discard_label)
                                         .on_click(cx.listener(|this, _, window, cx| {
-                                            this.force_quit(window, cx);
+                                            this.confirm_discard_and_proceed(window, cx);
                                         })),
-                                ),
+                                )
+                                .when(any_saveable, |el| {
+                                    el.child(
+                                        Button::new("qc-save")
+                                            .primary()
+                                            .small()
+                                            .label(save_label)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.confirm_save_and_proceed(window, cx);
+                                            })),
+                                    )
+                                }),
                         ),
                 )
                 .into_any_element(),

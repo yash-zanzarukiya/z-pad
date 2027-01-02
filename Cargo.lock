@@ -9667,6 +9667,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "zp-cli"
+version = "0.2.1"
+
+[[package]]
 name = "zpad-app"
 version = "0.2.1"
 dependencies = [

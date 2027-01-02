@@ -27,7 +27,7 @@ if (-not $iscc) {
 if (-not $SkipBuild) {
     Push-Location $repoRoot
     try {
-        cargo build --release -p zpad-app
+        cargo build --release -p zpad-app -p zp-cli
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build --release failed with exit code $LASTEXITCODE"
         }
@@ -39,6 +39,10 @@ if (-not $SkipBuild) {
 $releaseExe = Join-Path $repoRoot "target\release\z-pad.exe"
 if (-not (Test-Path $releaseExe)) {
     throw "Release binary not found at $releaseExe"
+}
+$cliExe = Join-Path $repoRoot "target\release\zp.exe"
+if (-not (Test-Path $cliExe)) {
+    throw "CLI binary not found at $cliExe"
 }
 
 $issPath = Join-Path $PSScriptRoot "z-pad.iss"
