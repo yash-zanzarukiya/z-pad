@@ -335,6 +335,7 @@ pub struct Workspace {
     pub status_flash: Option<String>,
     pub status_flash_until_ms: Option<u64>,
     pub pending_persist_at_ms: Option<u64>,
+    pub pending_spell_check: Option<(TabId, u64)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -538,6 +539,7 @@ impl Workspace {
             status_flash: None,
             status_flash_until_ms: None,
             pending_persist_at_ms: None,
+            pending_spell_check: None,
         };
 
         if let Some(msg) = startup_flash {
@@ -794,7 +796,7 @@ impl Workspace {
             false
         };
         if self.settings.spell_check {
-            self.refresh_tab_spell_check(tab_id, cx);
+            self.pending_spell_check = Some((tab_id, now + 250));
         }
         // Debounce disk writes to 350ms (zero synchronous fsync on every keystroke!)
         self.pending_persist_at_ms = Some(now + 350);
@@ -803,14 +805,25 @@ impl Workspace {
         }
     }
 
-    pub fn maybe_flush_debounced(&mut self, cx: &gpui_kit::App) -> bool {
+    pub fn maybe_flush_debounced(&mut self, cx: &mut Context<Self>) -> bool {
+        let now = now_ms();
+        let mut changed = false;
         if let Some(at) = self.pending_persist_at_ms
-            && now_ms() >= at
+            && now >= at
         {
             self.flush_debounced_now(cx);
-            return true;
+            changed = true;
         }
-        false
+        if let Some((tab_id, at)) = self.pending_spell_check
+            && now >= at
+        {
+            self.pending_spell_check = None;
+            if self.settings.spell_check {
+                self.refresh_tab_spell_check(tab_id, cx);
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub fn flush_debounced_now(&mut self, cx: &gpui_kit::App) {
@@ -1288,33 +1301,80 @@ impl Workspace {
         cx.notify();
     }
 
-    pub fn reconcile_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.active_tab() else { return };
-        let Some(path) = tab.meta.file_path.clone() else {
-            return;
+    pub fn open_file_paths(&self) -> Vec<PathBuf> {
+        self.tabs
+            .iter()
+            .filter(|t| t.meta.open)
+            .filter_map(|t| t.meta.file_path.clone())
+            .collect()
+    }
+
+    fn reconcile_tab_at(&mut self, pos: usize, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(path) = self.tabs[pos].meta.file_path.clone() else {
+            return false;
         };
+        let is_active = self.active_tab_id == Some(self.tabs[pos].meta.id);
+        let is_dirty = self.tabs[pos].meta.is_dirty;
+        let synced_mtime = self.tabs[pos].meta.synced_mtime;
         let observed = file_mtime_ms(&path);
-        let freshness =
-            zpad_core::compute_freshness(tab.meta.is_dirty, tab.meta.synced_mtime, observed);
+
+        // Handle a never-saved CLI path that was created externally on disk.
+        if synced_mtime.is_none() && observed.is_some() {
+            let was_conflict = self.tabs[pos].conflict;
+            if is_dirty {
+                self.tabs[pos].stale = true;
+                self.tabs[pos].conflict = true;
+                if !was_conflict && is_active {
+                    self.flash("File created on disk — resolve conflict above");
+                }
+                return !was_conflict;
+            }
+            if let Ok(opened) = read_file_encoded(&path) {
+                let text_for_ed = opened.text.clone();
+                let t = &mut self.tabs[pos];
+                t.meta.file_encoding = Some(opened.encoding);
+                t.meta.file_eol = Some(opened.eol);
+                t.saved_encoding = Some(opened.encoding);
+                t.saved_eol = Some(opened.eol);
+                t.meta.decoded_lossy = opened.lossy;
+                t.meta.synced_mtime = opened.mtime;
+                t.meta.is_dirty = false;
+                t.pristine_content = Some(opened.text);
+                t.stale = false;
+                t.conflict = false;
+                t.editor.update(cx, |s, cx| {
+                    s.set_readonly(opened.lossy, cx);
+                    s.set_value(text_for_ed, window, cx);
+                });
+                self.persist_index();
+                return true;
+            }
+            return false;
+        }
+
+        let freshness = zpad_core::compute_freshness(is_dirty, synced_mtime, observed);
         match freshness {
             Freshness::InSync | Freshness::LocalOnly => {
-                if let Some(t) = self.active_tab_mut() {
-                    t.stale = false;
-                    t.conflict = false;
-                }
+                let changed = self.tabs[pos].stale || self.tabs[pos].conflict;
+                self.tabs[pos].stale = false;
+                self.tabs[pos].conflict = false;
+                changed
             }
             Freshness::Conflict => {
-                if let Some(t) = self.active_tab_mut() {
-                    t.stale = true;
-                    t.conflict = true;
+                let was_conflict = self.tabs[pos].conflict;
+                self.tabs[pos].stale = true;
+                self.tabs[pos].conflict = true;
+                if !was_conflict && is_active {
+                    self.flash("File changed on disk — resolve conflict above");
                 }
-                self.flash("File changed on disk — resolve conflict above");
+                !was_conflict
             }
             Freshness::Stale => {
                 // Reload silently only when clean
-                if let Ok(opened) = read_file_encoded(&path) {
-                    if let Some(t) = self.active_tab_mut() {
+                match read_file_encoded(&path) {
+                    Ok(opened) => {
                         let text_for_ed = opened.text.clone();
+                        let t = &mut self.tabs[pos];
                         t.meta.file_encoding = Some(opened.encoding);
                         t.meta.file_eol = Some(opened.eol);
                         t.saved_encoding = Some(opened.encoding);
@@ -1329,11 +1389,74 @@ impl Workspace {
                             s.set_readonly(opened.lossy, cx);
                             s.set_value(text_for_ed, window, cx);
                         });
+                        if is_active {
+                            let name = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("file");
+                            self.flash(format!("Reloaded {name} from disk"));
+                        }
+                        self.persist_index();
+                        true
                     }
-                    self.persist_index();
+                    Err(err) => {
+                        if is_active {
+                            self.flash(format!("Auto-reload skipped: {err}"));
+                        }
+                        false
+                    }
                 }
             }
-            Freshness::Unknown => {}
+            Freshness::Unknown => false,
+        }
+    }
+
+    pub fn reconcile_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.active_tab_id else { return };
+        if let Some(pos) = self.tabs.iter().position(|t| t.meta.id == id)
+            && self.reconcile_tab_at(pos, window, cx)
+        {
+            cx.notify();
+        }
+    }
+
+    pub fn reconcile_changed_paths(
+        &mut self,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        for pos in 0..self.tabs.len() {
+            if !self.tabs[pos].meta.open {
+                continue;
+            }
+            let matches = self.tabs[pos]
+                .meta
+                .file_path
+                .as_deref()
+                .is_some_and(|tab_path| paths.iter().any(|p| paths_match(tab_path, p)));
+            if matches && self.reconcile_tab_at(pos, window, cx) {
+                changed = true;
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    pub fn reconcile_all_file_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut changed = false;
+        for pos in 0..self.tabs.len() {
+            if self.tabs[pos].meta.open
+                && self.tabs[pos].meta.is_file_backed()
+                && self.reconcile_tab_at(pos, window, cx)
+            {
+                changed = true;
+            }
+        }
+        if changed {
+            cx.notify();
         }
     }
 

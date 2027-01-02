@@ -1,3 +1,4 @@
+pub mod file_watcher;
 pub mod global_hotkey;
 pub mod spell_check;
 pub mod updater;

@@ -201,6 +201,7 @@ fn main() {
 
     let (shell_tx, shell_rx) = mpsc::channel::<ShellEvent>();
     let (update_tx, update_rx) = mpsc::channel::<UpdateEvent>();
+    let (watch_tx, watch_rx) = mpsc::channel::<std::path::PathBuf>();
     if !ensure_single_instance(startup_file.as_ref(), shell_tx.clone()) {
         return;
     }
@@ -443,6 +444,10 @@ fn main() {
                     });
                 }
 
+                let mut file_watcher = zpad_platform::file_watcher::FileWatcher::start(watch_tx).ok();
+                let mut last_watched_files: Vec<std::path::PathBuf> = Vec::new();
+                let mut was_window_active = false;
+
                 loop {
                     cx.background_executor()
                         .timer(Duration::from_millis(120))
@@ -523,7 +528,47 @@ fn main() {
                         }
                     }
 
-                    // Expire flash messages & flush debounced persistence
+                    // Keep parent-dir watcher synced with open file-backed tabs and drain changes.
+                    let mut changed_paths = Vec::new();
+                    while let Ok(p) = watch_rx.try_recv() {
+                        changed_paths.push(p);
+                    }
+                    let open_files = cx.update(|cx| view.read(cx).open_file_paths());
+                    if open_files != last_watched_files {
+                        if let Some(fw) = file_watcher.as_mut() {
+                            fw.sync_files(&open_files);
+                        }
+                        last_watched_files = open_files;
+                    }
+
+                    let is_active = cx
+                        .update(|cx| {
+                            win_handle
+                                .update(cx, |_, window, _| window.is_window_active())
+                                .unwrap_or(false)
+                        });
+                    let gained_focus = is_active && !was_window_active;
+                    was_window_active = is_active;
+
+                    if gained_focus {
+                        cx.update(|cx| {
+                            let _ = win_handle.update(cx, |_, window, cx| {
+                                view.update(cx, |ws, cx| {
+                                    ws.reconcile_all_file_tabs(window, cx);
+                                });
+                            });
+                        });
+                    } else if !changed_paths.is_empty() {
+                        cx.update(|cx| {
+                            let _ = win_handle.update(cx, |_, window, cx| {
+                                view.update(cx, |ws, cx| {
+                                    ws.reconcile_changed_paths(&changed_paths, window, cx);
+                                });
+                            });
+                        });
+                    }
+
+                    // Expire flash messages & flush debounced persistence / spell check
                     cx.update(|cx| {
                         view.update(cx, |ws, cx| {
                             let mut notify = ws.expire_flash();

@@ -9891,6 +9891,7 @@ dependencies = [
  "anyhow",
  "hex",
  "image",
+ "notify",
  "open",
  "reqwest",
  "sha2",

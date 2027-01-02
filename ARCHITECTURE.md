@@ -75,6 +75,7 @@ z-pad/
     ├── zpad-platform/             # OS & network integration
     │   └── src/
     │       ├── lib.rs             # CLI file arg resolution, OS dark-mode probe (CREATE_NO_WINDOW), open_external
+    │       ├── file_watcher.rs    # Non-recursive parent-dir notify watcher for live reload & conflict detection
     │       ├── global_hotkey.rs   # Dedicated RegisterHotKey/GetMessageW thread (Win32)
     │       ├── spell_check.rs     # Native Windows ISpellChecker wrapper + UTF-16->UTF-8 range conversion
     │       ├── updater.rs         # Blocking reqwest (rustls) GitHub Releases check, SHA-256 downloader, silent launch
@@ -97,7 +98,7 @@ z-pad/
 ## 4. UI & Editor Engine (`gpui-kit 1.2.0`)
 
 - **Editor (`Editor` / `EditorState`):** Rope-backed engine with display/wrap/fold maps, `EntityInputHandler` IME, coalesced undo/redo, multi-cursor (`Ctrl+D`, `Ctrl+Shift+L`, `Ctrl+Alt+Up`/`Down`, `Alt+Up`/`Down`, `Shift+Alt+Up`/`Down`, `Ctrl+Shift+K`, `Ctrl+/`), native `Scrollbar`, built-in `Ctrl+F`/`Ctrl+H` find/replace, auto-close pairs, bracket matching, indent guides, gutter folding (plus palette commands for fold all / unfold all / level 1–2), per-tab auto-detected indentation and undoable tab/space conversion, and Tree-sitter highlighting (`astro`, `bash`, `c`, `cmake`, `cpp`, `csharp`, `css`, `diff`, `go`, `graphql`, `html`, `java`, `javascript`, `json`, `kotlin`, `lua`, `make`, `markdown`, `markdown-inline`, `php`, `proto`, `python`, `ruby`, `rust`, `sql`, `svelte`, `swift`, `toml`, `tsx`, `typescript`, `yaml`, `zig`). `gpui-kit 1.2.0` has no `tree-sitter-powershell` grammar and disables `syntect` while `tree-sitter` is enabled.
-- **Spell Check (`ZpadSpellChecker`):** Bridges `zpad_platform::spell_check::NativeSpellChecker` to GPUI Kit's `SpellChecker` trait. Because `gpui-base 1.2.0` does not auto-render misspellings in `Editor` mode, `build_spell_decorations` attaches wavy `TextDecoration` underlines while skipping the word currently touching the caret.
+- **Spell Check (`ZpadSpellChecker`):** Off by default. Bridges `zpad_platform::spell_check::NativeSpellChecker` to GPUI Kit's `SpellChecker` trait. Because `gpui-base 1.2.0` does not auto-render misspellings in `Editor` mode, `build_spell_decorations` attaches wavy `TextDecoration` underlines (debounced 250 ms on edit when enabled) while skipping the word currently touching the caret.
 - **Markdown Preview (`TextView::markdown`):** Selectable, scrollable preview toggled via `Ctrl+M` with interactive task-list checkboxes (`on_task_toggle`) writing back to the underlying `EditorState`.
 - **Window Chrome & Layout:** Optional `TitleBar` (`show_title_bar`). When hidden, the Z Pad logo menu merges into the left side of the tab bar (`as_title_bar`). Built on `TitleBar::window_options()` for native drag, double-click maximize, Aero Snap, DPI resize borders, and min size `520x360`.
 - **Tabs & History:** Pinned/unpinned underline tabs with overflow menu, drag-reorder (pinned boundary guarded), middle-click close, per-tab close button, dirty/lossy/conflict dots, right-click context menu, and a recently-closed stack (`MAX_CLOSED_TABS = 20`, `Ctrl+Shift+T`).
