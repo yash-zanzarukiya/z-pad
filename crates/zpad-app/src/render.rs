@@ -3,21 +3,34 @@ use crate::icons::{self, file_icon_spec, zed_icon};
 use crate::workspace::{PaletteIcon, PaletteKind, Workspace};
 use crate::zed_theme::ZedTokens;
 use gpui_kit::{
-    Anchor, ClipboardItem, Context, ExternalPaths, FontWeight, HighlightStyle, Hsla, ImageSource,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render, Role,
-    SharedString, SharedUri, StatefulInteractiveElement, StyleRefinement, Styled,
-    TestSupportExt as _, WhiteSpace, Window, WindowControlArea,
-    base::text::{CodeBlock, TextView, TextViewStyle},
+    Anchor, App, ClipboardItem, Context, Entity, ExternalPaths, FontWeight, HighlightStyle, Hsla,
+    ImageSource, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    ParentElement, Render, Role, SharedString, SharedUri, StatefulInteractiveElement,
+    StyleRefinement, Styled, TestSupportExt as _, WhiteSpace, Window, WindowControlArea,
+    base::{
+        input::Rope,
+        text::{
+            CodeBlock, MarkdownExtensions, MarkdownNode, MarkdownParseContext, MarkdownPlugin,
+            TextView, TextViewStyle, markdown_ast,
+        },
+    },
     component::{
         ActiveTheme as _, Icon, IconName, Side, Sizable as _,
         button::{Button, ButtonVariants as _},
+        highlighter::{HighlightTheme, LanguageRegistry, SyntaxHighlighter},
         input::{Editor, GutterStyle, Input, LearnSpelling},
         menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
     },
     div, point, prelude::*, px, relative, rems, rgb, rgba, transparent_black,
 };
+use std::cell::RefCell;
 use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Weak};
 use zpad_core::{LanguageId, TabId, ThemeMode, ThemePreset, ViewMode};
 
 #[derive(Clone)]
@@ -238,6 +251,620 @@ fn resolve_markdown_image(base_dir: Option<&Path>, uri: &SharedUri) -> ImageSour
         ImageSource::from(path)
     } else {
         uri.clone().into()
+    }
+}
+
+const FRONTMATTER_NODE_NAME: &str = "frontmatter";
+
+#[derive(Debug, Clone, PartialEq)]
+struct FrontmatterEntry {
+    key: SharedString,
+    value: SharedString,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct FrontmatterTable {
+    entries: Vec<FrontmatterEntry>,
+}
+
+impl FrontmatterTable {
+    fn plain_text(&self) -> String {
+        self.entries
+            .iter()
+            .map(|entry| format!("{}: {}", entry.key, entry.value))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+/// Renders top-level YAML frontmatter as a GitHub-style bordered key/value table
+/// styled with the active preview palette. Unsupported/nested YAML returns `None`
+/// so TextView falls back cleanly to a fenced YAML code block.
+struct FrontmatterTablePlugin {
+    palette: PreviewPalette,
+    scale: f32,
+    ui_font: SharedString,
+}
+
+impl MarkdownPlugin for FrontmatterTablePlugin {
+    fn is_block(&self) -> bool {
+        true
+    }
+
+    fn name(&self) -> &str {
+        FRONTMATTER_NODE_NAME
+    }
+
+    fn parse(
+        &self,
+        node: &markdown_ast::Node,
+        cx: &MarkdownParseContext<'_>,
+    ) -> Option<MarkdownNode> {
+        let markdown_ast::Node::Yaml(yaml) = node else {
+            return None;
+        };
+        let table = parse_frontmatter_entries(&yaml.value)?;
+        let text = table.plain_text();
+        Some(
+            MarkdownNode::new(FRONTMATTER_NODE_NAME, table)
+                .text(text)
+                .markdown(cx.node_source(node).unwrap_or(yaml.value.as_str())),
+        )
+    }
+
+    fn render(&self, node: &MarkdownNode, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let Some(table) = node.data::<FrontmatterTable>() else {
+            return div().into_any_element();
+        };
+        let palette = self.palette;
+        let u = self.scale;
+        let ui_font = self.ui_font.clone();
+        let row_count = table.entries.len();
+
+        div()
+            .w_full()
+            .border_1()
+            .border_color(palette.border)
+            .rounded(px(8.0))
+            .overflow_hidden()
+            .font_family(ui_font)
+            .text_size(px(14.5 * u))
+            .line_height(relative(1.45))
+            .text_color(palette.text)
+            .children(table.entries.iter().enumerate().map(|(ix, entry)| {
+                let is_last = ix + 1 == row_count;
+                div()
+                    .w_full()
+                    .flex()
+                    .items_stretch()
+                    .when(!is_last, |this| {
+                        this.border_b_1().border_color(palette.border)
+                    })
+                    .child(
+                        div()
+                            .w(relative(0.32))
+                            .min_w(px(120.0 * u))
+                            .max_w(px(240.0 * u))
+                            .flex_none()
+                            .bg(palette.table_head_bg)
+                            .border_r_1()
+                            .border_color(palette.border)
+                            .px(px(16.0 * u))
+                            .py(px(11.0 * u))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_center()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(entry.key.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .px(px(16.0 * u))
+                            .py(px(11.0 * u))
+                            .flex()
+                            .items_center()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .whitespace_normal()
+                                    .child(entry.value.clone()),
+                            ),
+                    )
+            }))
+            .into_any_element()
+    }
+}
+
+fn unquote_yaml_scalar(raw: &str) -> Option<String> {
+    if let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next()? {
+                    '\\' => out.push('\\'),
+                    '"' => out.push('"'),
+                    'n' => out.push('\n'),
+                    't' => out.push('\t'),
+                    _ => return None,
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        return Some(out);
+    }
+    if let Some(inner) = raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        return Some(inner.replace("''", "'"));
+    }
+    None
+}
+
+fn parse_frontmatter_entries(value: &str) -> Option<FrontmatterTable> {
+    #[derive(Clone, Copy)]
+    enum ScalarStyle {
+        Plain,
+        Folded,
+        Literal,
+        Empty,
+    }
+
+    struct Entry {
+        key: String,
+        value: String,
+        style: ScalarStyle,
+        indent: Option<usize>,
+        lines: usize,
+    }
+
+    fn push_continuation(entry: &mut Entry, line: &str) -> Option<()> {
+        let line = if line.is_empty() {
+            ""
+        } else {
+            let indent = line.bytes().take_while(|byte| *byte == b' ').count();
+            if indent == line.len() && entry.indent.is_none() {
+                return None;
+            }
+            let required = *entry.indent.get_or_insert(indent);
+            if required == 0 || (indent < required && indent != line.len()) {
+                return None;
+            }
+            &line[required.min(line.len())..]
+        };
+        match entry.style {
+            ScalarStyle::Folded => {
+                if line.starts_with([' ', '\t']) {
+                    return None;
+                }
+                if line.is_empty() {
+                    entry.value.push('\n');
+                    entry.lines += 1;
+                    return Some(());
+                }
+                if !entry.value.is_empty() && !entry.value.ends_with('\n') {
+                    entry.value.push(' ');
+                }
+            }
+            ScalarStyle::Literal => {
+                if entry.lines > 0 {
+                    entry.value.push('\n');
+                }
+            }
+            ScalarStyle::Plain | ScalarStyle::Empty => return None,
+        }
+        entry.value.push_str(line);
+        entry.lines += 1;
+        Some(())
+    }
+
+    fn is_plain_key(key: &str) -> bool {
+        !key.is_empty()
+            && key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    }
+
+    let mut entries = Vec::new();
+    let mut current: Option<Entry> = None;
+
+    for line in value.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if current
+                .as_ref()
+                .is_some_and(|e| matches!(e.style, ScalarStyle::Folded | ScalarStyle::Literal))
+            {
+                push_continuation(current.as_mut()?, line)?;
+            }
+            continue;
+        }
+
+        let is_top_level = !line.starts_with([' ', '\t']);
+        if trimmed.starts_with('#') && is_top_level {
+            continue;
+        }
+
+        if is_top_level {
+            let (key, raw_value) = line.split_once(':')?;
+            if !raw_value.is_empty() && !raw_value.starts_with([' ', '\t']) {
+                return None;
+            }
+            let key = key.trim();
+            if !is_plain_key(key) {
+                return None;
+            }
+            if let Some(entry) = current.take() {
+                entries.push(entry);
+            }
+
+            let raw_value = raw_value.trim();
+            let (val, style) = match raw_value {
+                ">-" | ">" => (String::new(), ScalarStyle::Folded),
+                "|-" | "|" => (String::new(), ScalarStyle::Literal),
+                "" => (String::new(), ScalarStyle::Empty),
+                _ if raw_value.starts_with('"') || raw_value.starts_with('\'') => {
+                    (unquote_yaml_scalar(raw_value)?, ScalarStyle::Plain)
+                }
+                _ if raw_value.starts_with('[') && raw_value.ends_with(']') => {
+                    let inner = raw_value[1..raw_value.len() - 1].trim();
+                    if inner.contains(['[', ']', '{', '}']) {
+                        return None;
+                    }
+                    let joined = inner
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|item| {
+                            if item.starts_with('"') || item.starts_with('\'') {
+                                unquote_yaml_scalar(item).unwrap_or_else(|| item.to_string())
+                            } else {
+                                item.to_string()
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    (joined, ScalarStyle::Plain)
+                }
+                _ => {
+                    if raw_value
+                        .starts_with(['{', '}', '&', '*', '!', '|', '>', '#', '%', '@', '`', ']'])
+                        || ["- ", "? ", ": ", "-\t", "?\t", ":\t"]
+                            .iter()
+                            .any(|prefix| raw_value.starts_with(prefix))
+                        || raw_value.ends_with(':')
+                        || [" #", "\t#", ": ", ":\t"]
+                            .iter()
+                            .any(|pat| raw_value.contains(pat))
+                    {
+                        return None;
+                    }
+                    (raw_value.to_string(), ScalarStyle::Plain)
+                }
+            };
+            current = Some(Entry {
+                key: key.to_string(),
+                value: val,
+                style,
+                indent: None,
+                lines: 0,
+            });
+        } else if current
+            .as_ref()
+            .is_some_and(|e| matches!(e.style, ScalarStyle::Folded | ScalarStyle::Literal))
+        {
+            push_continuation(current.as_mut()?, line)?;
+        } else {
+            return None;
+        }
+    }
+
+    if let Some(entry) = current {
+        entries.push(entry);
+    }
+    if entries.is_empty() {
+        return None;
+    }
+
+    Some(FrontmatterTable {
+        entries: entries
+            .into_iter()
+            .map(|entry| FrontmatterEntry {
+                key: entry.key.into(),
+                value: if matches!(entry.style, ScalarStyle::Folded | ScalarStyle::Literal) {
+                    entry.value.trim_end_matches('\n').to_owned().into()
+                } else {
+                    entry.value.into()
+                },
+            })
+            .collect(),
+    })
+}
+
+const CODE_BLOCK_NODE_NAME: &str = "zpad-code-block";
+
+#[derive(Debug, Clone, PartialEq)]
+struct CodeBlockData {
+    lang: Option<SharedString>,
+    code: SharedString,
+    fenced: SharedString,
+}
+
+fn wrap_in_fence(code: &str) -> String {
+    let mut max_run = 0usize;
+    let mut cur = 0usize;
+    for b in code.bytes() {
+        if b == b'`' {
+            cur += 1;
+            max_run = max_run.max(cur);
+        } else {
+            cur = 0;
+        }
+    }
+    let fence = "`".repeat(max_run.max(2) + 1);
+    if code.ends_with('\n') {
+        format!("{fence}\n{code}{fence}")
+    } else {
+        format!("{fence}\n{code}\n{fence}")
+    }
+}
+
+fn code_block_element_key(node: &MarkdownNode, data: &CodeBlockData) -> u64 {
+    let mut h = DefaultHasher::new();
+    node.source_range().hash(&mut h);
+    data.lang.hash(&mut h);
+    data.code.hash(&mut h);
+    h.finish()
+}
+
+type SharedCodeHighlighter =
+    dyn Fn(&CodeBlock) -> Vec<(Range<usize>, HighlightStyle)> + Send + Sync;
+
+/// Returns a stable `Arc` highlighter per `(lang, theme)` so `gpui-base` keeps its
+/// own highlight cache across frames. Uses `Weak<HighlightTheme>` to avoid both
+/// retain cycles and raw-pointer address reuse after a theme is dropped.
+fn shared_code_block_highlighter(
+    lang: &SharedString,
+    theme: &Arc<HighlightTheme>,
+) -> Arc<SharedCodeHighlighter> {
+    struct Entry {
+        theme: Weak<HighlightTheme>,
+        lang: SharedString,
+        highlighter: Arc<SharedCodeHighlighter>,
+    }
+
+    const MAX_ENTRIES: usize = 32;
+    thread_local! {
+        static CACHE: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
+        static HIGHLIGHTERS: RefCell<HashMap<SharedString, SyntaxHighlighter>> =
+            RefCell::new(HashMap::new());
+    }
+
+    let weak_theme = Arc::downgrade(theme);
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache.retain(|entry| entry.theme.strong_count() > 0);
+        if let Some(hit) = cache
+            .iter()
+            .find(|entry| entry.lang == *lang && Weak::ptr_eq(&entry.theme, &weak_theme))
+        {
+            return hit.highlighter.clone();
+        }
+        if cache.len() >= MAX_ENTRIES {
+            cache.remove(0);
+        }
+
+        let hl_lang = lang.clone();
+        let hl_theme = weak_theme.clone();
+        let highlighter: Arc<SharedCodeHighlighter> = Arc::new(move |block: &CodeBlock| {
+            let Some(theme) = hl_theme.upgrade() else {
+                return Vec::new();
+            };
+            let code = block.code();
+            HIGHLIGHTERS.with(|map| {
+                let mut map = map.borrow_mut();
+                let sh = map
+                    .entry(hl_lang.clone())
+                    .or_insert_with(|| SyntaxHighlighter::new(hl_lang.as_ref()));
+                if let Some(cfg) = LanguageRegistry::singleton().language(hl_lang.as_ref())
+                    && sh.language() != &cfg.name
+                {
+                    *sh = SyntaxHighlighter::new(hl_lang.as_ref());
+                }
+                let rope = Rope::from_str(code.as_ref());
+                sh.update(None, &rope, None);
+                sh.styles(&(0..code.len()), theme.as_ref())
+            })
+        });
+        cache.push(Entry {
+            theme: weak_theme,
+            lang: lang.clone(),
+            highlighter: highlighter.clone(),
+        });
+        highlighter
+    })
+}
+
+fn copy_code_block(code: &SharedString, ws: &Entity<Workspace>, cx: &mut App) {
+    cx.write_to_clipboard(ClipboardItem::new_string(code.to_string()));
+    ws.update(cx, |ws, cx| {
+        ws.flash("Copied code block");
+        cx.notify();
+    });
+}
+
+/// Renders fenced code blocks without `gpui-base`'s opaque corner action background,
+/// enabling full-block hover to reveal the copy button, clean transparent language
+/// labels, and Alt+Click anywhere on the block to copy.
+struct CodeBlockPlugin {
+    palette: PreviewPalette,
+    scale: f32,
+    ui_font: SharedString,
+    mono_font: SharedString,
+    highlight_theme: Arc<HighlightTheme>,
+    workspace: Entity<Workspace>,
+}
+
+impl MarkdownPlugin for CodeBlockPlugin {
+    fn is_block(&self) -> bool {
+        true
+    }
+
+    fn name(&self) -> &str {
+        CODE_BLOCK_NODE_NAME
+    }
+
+    fn parse(
+        &self,
+        node: &markdown_ast::Node,
+        cx: &MarkdownParseContext<'_>,
+    ) -> Option<MarkdownNode> {
+        let markdown_ast::Node::Code(raw) = node else {
+            return None;
+        };
+        let lang = raw
+            .lang
+            .as_deref()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(|l| SharedString::from(l.to_string()));
+        let code = SharedString::from(raw.value.clone());
+        let fenced = SharedString::from(wrap_in_fence(&raw.value));
+        let data = CodeBlockData { lang, code, fenced };
+        let markdown_src = cx.node_source(node).unwrap_or(raw.value.as_str());
+        Some(
+            MarkdownNode::new(CODE_BLOCK_NODE_NAME, data)
+                .text(raw.value.clone())
+                .markdown(markdown_src),
+        )
+    }
+
+    fn render(&self, node: &MarkdownNode, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let Some(data) = node.data::<CodeBlockData>() else {
+            return div().into_any_element();
+        };
+
+        let key = code_block_element_key(node, data);
+        let grp = SharedString::from(format!("cb-grp-{key}"));
+        let palette = self.palette;
+        let u = self.scale;
+        let ui_font = self.ui_font.clone();
+        let mono_font = self.mono_font.clone();
+        let highlight_theme = self.highlight_theme.clone();
+        let code_for_alt = data.code.clone();
+        let code_for_btn = data.code.clone();
+        let ws_for_alt = self.workspace.clone();
+        let ws_for_btn = self.workspace.clone();
+        let lang = data.lang.clone();
+        let lang_for_hl = lang.clone();
+
+        let mut inner_code_style = StyleRefinement::default()
+            .bg(transparent_black())
+            .border_0()
+            .rounded(px(0.0))
+            .px(px(16.0 * u))
+            .py(px(14.0 * u))
+            .font_family(mono_font.clone())
+            .text_size(px(14.0 * u))
+            .line_height(relative(1.6));
+        inner_code_style.overflow.x = Some(gpui_kit::Overflow::Scroll);
+        inner_code_style.text.white_space = Some(WhiteSpace::Nowrap);
+
+        let inner_tv_style = TextViewStyle::default()
+            .with_foreground(palette.text)
+            .with_muted_foreground(palette.muted)
+            .with_selection(palette.selection)
+            .with_code_background(transparent_black())
+            .with_border(transparent_black())
+            .with_code_block(inner_code_style)
+            .with_dark(palette.is_dark);
+
+        let mut inner_tv = TextView::markdown(("cb-inner", key), data.fenced.clone())
+            .w_full()
+            .font_family(mono_font)
+            .text_size(px(14.0 * u))
+            .line_height(relative(1.6))
+            .text_color(palette.text)
+            .selectable(true)
+            .scrollable(false)
+            .style(inner_tv_style);
+
+        if let Some(hl_lang) = lang_for_hl {
+            inner_tv = inner_tv.shared_code_block_highlighter(shared_code_block_highlighter(
+                &hl_lang,
+                &highlight_theme,
+            ));
+        }
+
+        div()
+            .id(("cb-outer", key))
+            .group(grp.clone())
+            .relative()
+            .w_full()
+            .min_w_0()
+            .bg(palette.code_bg)
+            .border_1()
+            .border_color(palette.border)
+            .rounded(px(8.0))
+            .overflow_hidden()
+            .capture_any_mouse_down(move |ev: &MouseDownEvent, _window, cx| {
+                if ev.button == MouseButton::Left && ev.modifiers.alt {
+                    cx.stop_propagation();
+                    copy_code_block(&code_for_alt, &ws_for_alt, cx);
+                }
+            })
+            .child(inner_tv)
+            .child(
+                div()
+                    .absolute()
+                    .top(px(8.0 * u))
+                    .right(px(8.0 * u))
+                    .h(px(26.0 * u))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .when_some(lang, |this, label| {
+                        this.child(
+                            div()
+                                .px(px(6.0 * u))
+                                .font_family(ui_font)
+                                .text_size(px(11.5 * u))
+                                .line_height(relative(1.2))
+                                .text_color(palette.muted)
+                                .opacity(0.65)
+                                .group_hover(grp.clone(), |st| st.opacity(0.0))
+                                .child(label),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id(("copy-code", key))
+                            .absolute()
+                            .right_0()
+                            .top_0()
+                            .size(px(26.0 * u))
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(palette.border)
+                            .bg(palette.code_bg)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .opacity(0.0)
+                            .group_hover(grp, |st| st.opacity(1.0))
+                            .hover(move |st| st.bg(palette.action_hover))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                copy_code_block(&code_for_btn, &ws_for_btn, cx);
+                            })
+                            .child(zed_icon(icons::COPY, 13.0 * u, palette.muted)),
+                    ),
+            )
+            .into_any_element()
     }
 }
 
@@ -2886,7 +3513,19 @@ impl Workspace {
                 .with_table_row_hover(palette.table_hover)
                 .with_dark(palette.is_dark);
 
-            let action_ui_font = ui_font.clone();
+            let code_block_plugin = CodeBlockPlugin {
+                palette,
+                scale: u,
+                ui_font: ui_font.clone(),
+                mono_font: mono_font.clone(),
+                highlight_theme: cx.theme().highlight_theme.clone(),
+                workspace: copy_entity,
+            };
+            let frontmatter_plugin = FrontmatterTablePlugin {
+                palette,
+                scale: u,
+                ui_font: ui_font.clone(),
+            };
             return div()
                 .id(("md-preview", tab_id.0.as_u128() as u64))
                 .size_full()
@@ -2904,70 +3543,10 @@ impl Workspace {
                         .px(px(horizontal_pad))
                         .pt(px(36.0 * u))
                         .pb(px(64.0 * u))
+                        .markdown_extensions(MarkdownExtensions::default().frontmatter())
+                        .plugin(frontmatter_plugin)
+                        .plugin(code_block_plugin)
                         .image_source(move |uri| resolve_markdown_image(base_dir.as_deref(), uri))
-                        .code_block_actions(move |block: &CodeBlock, _window, _cx| {
-                            let lang = block.lang().filter(|l| !l.is_empty());
-                            let code = block.code();
-                            let action_entity = copy_entity.clone();
-                            let label_font = action_ui_font.clone();
-                            let grp = SharedString::from("code-actions");
-                            div()
-                                .id("code-actions")
-                                .group(grp.clone())
-                                .relative()
-                                .min_w(px(28.0 * u))
-                                .h(px(26.0 * u))
-                                .flex()
-                                .items_center()
-                                .justify_end()
-                                .when_some(lang, |this, label| {
-                                    this.child(
-                                        div()
-                                            .px(px(6.0 * u))
-                                            .font_family(label_font)
-                                            .text_size(px(11.5 * u))
-                                            .line_height(relative(1.2))
-                                            .text_color(palette.muted)
-                                            .opacity(0.65)
-                                            .group_hover(grp.clone(), |st| st.opacity(0.0))
-                                            .child(label),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .id("copy-code")
-                                        .absolute()
-                                        .right_0()
-                                        .top_0()
-                                        .size(px(26.0 * u))
-                                        .rounded(px(6.0))
-                                        .border_1()
-                                        .border_color(palette.border)
-                                        .bg(palette.code_bg)
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .cursor_pointer()
-                                        .opacity(0.0)
-                                        .group_hover(grp, |st| st.opacity(1.0))
-                                        .hover(move |st| st.bg(palette.action_hover))
-                                        .on_click(move |_, _, cx| {
-                                            cx.stop_propagation();
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                code.to_string(),
-                                            ));
-                                            action_entity.update(cx, |ws, cx| {
-                                                ws.flash("Copied code block");
-                                                cx.notify();
-                                            });
-                                        })
-                                        .child(zed_icon(
-                                            icons::COPY,
-                                            13.0 * u,
-                                            palette.muted,
-                                        )),
-                                )
-                        })
                         .on_task_toggle(move |ev, window, cx| {
                             let marker = ev.marker_range();
                             let checked = ev.checked();
@@ -4000,5 +4579,79 @@ impl Workspace {
                 )
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_skill_frontmatter_table() {
+        let yaml = "name: grill-with-docs\ndescription: A relentless interview to sharpen a plan or design, which also creates docs (ADR's and glossary) as we go.\ndisable-model-invocation: true";
+        let table = parse_frontmatter_entries(yaml).expect("skill frontmatter");
+        assert_eq!(table.entries.len(), 3);
+        assert_eq!(table.entries[0].key.as_ref(), "name");
+        assert_eq!(table.entries[0].value.as_ref(), "grill-with-docs");
+        assert_eq!(
+            table.entries[1].value.as_ref(),
+            "A relentless interview to sharpen a plan or design, which also creates docs (ADR's and glossary) as we go."
+        );
+        assert_eq!(table.entries[2].key.as_ref(), "disable-model-invocation");
+        assert_eq!(table.entries[2].value.as_ref(), "true");
+    }
+
+    #[test]
+    fn parses_quoted_arrays_and_block_scalars() {
+        let yaml = "title: \"Hello: world\"\nnote: 'It''s fine'\ntags: [\"alpha\", beta]\ndescription: >-\n  First line\n  second line.\nliteral: |-\n  line 1\n  line 2";
+        let table = parse_frontmatter_entries(yaml).expect("extended frontmatter");
+        assert_eq!(table.entries[0].value.as_ref(), "Hello: world");
+        assert_eq!(table.entries[1].value.as_ref(), "It's fine");
+        assert_eq!(table.entries[2].value.as_ref(), "alpha, beta");
+        assert_eq!(table.entries[3].value.as_ref(), "First line second line.");
+        assert_eq!(table.entries[4].value.as_ref(), "line 1\nline 2");
+    }
+
+    #[test]
+    fn rejects_nested_and_unsupported_yaml_for_code_fallback() {
+        for yaml in [
+            "config:\n  theme: dark",
+            "- name: list-item",
+            "title: value # trailing comment",
+            "ref: *anchor",
+            "nested: [[a, b]]",
+            "empty_only_comment:\n  # nope",
+        ] {
+            assert!(parse_frontmatter_entries(yaml).is_none(), "{yaml:?}");
+        }
+    }
+
+    #[test]
+    fn wrap_in_fence_handles_embedded_backticks() {
+        assert_eq!(wrap_in_fence("let x = 1;"), "```\nlet x = 1;\n```");
+        assert_eq!(wrap_in_fence("a\n"), "```\na\n```");
+        assert_eq!(wrap_in_fence("```\ninner\n```"), "````\n```\ninner\n```\n````");
+    }
+
+    #[test]
+    fn shared_highlighter_reuses_arc_per_lang_and_theme() {
+        let rust = SharedString::from("rust");
+        let ts = SharedString::from("typescript");
+        let theme_a = Arc::new(HighlightTheme::default_dark().as_ref().clone());
+        let theme_b = Arc::new(HighlightTheme::default_light().as_ref().clone());
+
+        let h1 = shared_code_block_highlighter(&rust, &theme_a);
+        let h2 = shared_code_block_highlighter(&rust, &theme_a);
+        let h_ts = shared_code_block_highlighter(&ts, &theme_a);
+        let h_other_theme = shared_code_block_highlighter(&rust, &theme_b);
+
+        assert!(Arc::ptr_eq(&h1, &h2));
+        assert!(!Arc::ptr_eq(&h1, &h_ts));
+        assert!(!Arc::ptr_eq(&h1, &h_other_theme));
+
+        // Dropping the theme must drop the only strong theme ref (no retain cycle).
+        let weak_a = Arc::downgrade(&theme_a);
+        drop(theme_a);
+        assert!(weak_a.upgrade().is_none());
     }
 }
