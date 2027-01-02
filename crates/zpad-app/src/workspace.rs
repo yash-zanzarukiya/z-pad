@@ -3,7 +3,7 @@ use crate::zed_theme::ZedTokens;
 use gpui_kit::{
     Action, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, PathPromptOptions,
     ScrollHandle, Subscription, Window,
-    base::input::{AddCursorAbove, AddCursorBelow},
+    base::input::{AddCursorAbove, AddCursorBelow, Diagnostic, DiagnosticSeverity},
     component::{
         Theme,
         input::{
@@ -173,6 +173,7 @@ pub enum PaletteKind {
     Themes,
     RenameMeta,
     GoToLine,
+    Outline,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -336,6 +337,7 @@ pub struct Workspace {
     pub status_flash_until_ms: Option<u64>,
     pub pending_persist_at_ms: Option<u64>,
     pub pending_spell_check: Option<(TabId, u64)>,
+    pub pending_json_validate: Option<(TabId, u64)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -540,6 +542,7 @@ impl Workspace {
             status_flash_until_ms: None,
             pending_persist_at_ms: None,
             pending_spell_check: None,
+            pending_json_validate: None,
         };
 
         if let Some(msg) = startup_flash {
@@ -708,6 +711,16 @@ impl Workspace {
             ws.flush_debounced_now(cx);
         }
 
+        let json_ids: Vec<TabId> = ws
+            .tabs
+            .iter()
+            .filter(|t| t.meta.effective_language() == LanguageId::Json)
+            .map(|t| t.meta.id)
+            .collect();
+        for jid in json_ids {
+            ws.validate_tab_json(jid, cx);
+        }
+
         if let Some(path) = startup_file {
             ws.open_file_path(path, window, cx);
         } else {
@@ -798,6 +811,13 @@ impl Workspace {
         if self.settings.spell_check {
             self.pending_spell_check = Some((tab_id, now + 250));
         }
+        if self
+            .tabs
+            .iter()
+            .any(|t| t.meta.id == tab_id && t.meta.effective_language() == LanguageId::Json)
+        {
+            self.pending_json_validate = Some((tab_id, now + 250));
+        }
         // Debounce disk writes to 350ms (zero synchronous fsync on every keystroke!)
         self.pending_persist_at_ms = Some(now + 350);
         if dirty_changed {
@@ -822,6 +842,13 @@ impl Workspace {
                 self.refresh_tab_spell_check(tab_id, cx);
                 changed = true;
             }
+        }
+        if let Some((tab_id, at)) = self.pending_json_validate
+            && now >= at
+        {
+            self.pending_json_validate = None;
+            self.validate_tab_json(tab_id, cx);
+            changed = true;
         }
         changed
     }
@@ -1077,6 +1104,9 @@ impl Workspace {
                 self.settings = self.settings_store.get();
                 if lossy {
                     self.flash("Opened read-only (lossy decode) — use Save As (F12) to re-encode");
+                }
+                if lang == LanguageId::Json {
+                    self.validate_tab_json(id, cx);
                 }
                 self.flush_debounced_now(cx);
                 self.focus_active_editor(window, cx);
@@ -2484,6 +2514,114 @@ impl Workspace {
         }
     }
 
+    pub fn validate_tab_json(&self, tab_id: TabId, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.iter().find(|t| t.meta.id == tab_id) else {
+            return;
+        };
+        let is_json = tab.meta.effective_language() == LanguageId::Json;
+        let text = if is_json {
+            tab.editor.read(cx).value().to_string()
+        } else {
+            String::new()
+        };
+        let diag = if is_json && !text.trim().is_empty() {
+            match serde_json::from_str::<serde_json::Value>(&text) {
+                Ok(_) => None,
+                Err(err) => {
+                    let line_count = text.lines().count().max(1);
+                    let line_0 = err.line().saturating_sub(1).min(line_count - 1);
+                    let line_len = text
+                        .lines()
+                        .nth(line_0)
+                        .map(|l| l.chars().count())
+                        .unwrap_or(0);
+                    let col_0 = err.column().saturating_sub(1).min(line_len);
+                    let col_end = if col_0 < line_len {
+                        col_0 + 1
+                    } else {
+                        col_0
+                    };
+                    let start = Position::new(line_0 as u32, col_0 as u32);
+                    let end = Position::new(line_0 as u32, col_end as u32);
+                    Some(
+                        Diagnostic::new(start..end, err.to_string())
+                            .with_severity(DiagnosticSeverity::Error)
+                            .with_source("json"),
+                    )
+                }
+            }
+        } else {
+            None
+        };
+        tab.editor.update(cx, |s, cx| {
+            if let Some(ds) = s.diagnostics_mut() {
+                ds.clear();
+                if let Some(d) = diag {
+                    ds.push(d);
+                }
+                cx.notify();
+            }
+        });
+    }
+
+    pub fn format_active_json(&mut self, pretty: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        if tab.meta.decoded_lossy {
+            self.flash("Read-only file — JSON format blocked");
+            self.focus_active_editor(window, cx);
+            cx.notify();
+            return;
+        }
+        let tab_id = tab.meta.id;
+        let editor = tab.editor.clone();
+        let text = editor.read(cx).value().to_string();
+        if text.trim().is_empty() {
+            self.focus_active_editor(window, cx);
+            cx.notify();
+            return;
+        }
+        match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(val) => {
+                let formatted = if pretty {
+                    serde_json::to_string_pretty(&val)
+                } else {
+                    serde_json::to_string(&val)
+                };
+                match formatted {
+                    Ok(out) => {
+                        if out != text {
+                            editor.update(cx, |s, cx| {
+                                s.replace_all(out, window, cx);
+                            });
+                            self.on_editor_changed(tab_id, cx);
+                        }
+                        self.validate_tab_json(tab_id, cx);
+                        self.flash(if pretty {
+                            "Formatted JSON"
+                        } else {
+                            "Minified JSON"
+                        });
+                    }
+                    Err(e) => self.flash(format!("JSON format failed: {e}")),
+                }
+            }
+            Err(err) => {
+                let line_count = text.lines().count().max(1);
+                let line_0 = err.line().saturating_sub(1).min(line_count - 1);
+                let col_0 = err.column().saturating_sub(1);
+                editor.update(cx, |s, cx| {
+                    s.set_cursor_position(Position::new(line_0 as u32, col_0 as u32), window, cx);
+                });
+                self.validate_tab_json(tab_id, cx);
+                self.flash(format!("Invalid JSON: {err}"));
+            }
+        }
+        self.focus_active_editor(window, cx);
+        cx.notify();
+    }
+
     pub fn fold_active_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(tab) = self.active_tab() {
             tab.editor.update(cx, |s, cx| s.fold_all(cx));
@@ -2728,6 +2866,7 @@ impl Workspace {
             PaletteKind::Themes => "Select color theme…",
             PaletteKind::RenameMeta => "Search…",
             PaletteKind::GoToLine => "Line or line:col (e.g. 42 or 42:12)",
+            PaletteKind::Outline => "Filter symbols and headings…",
         };
         self.palette = Some(kind);
         self.palette_selected = 0;
@@ -2878,6 +3017,9 @@ impl Workspace {
                     ("find", "editor: find", "search in current file", PaletteIcon::Search, Some("ctrl-f")),
                     ("replace", "editor: replace", "find and replace in current file", PaletteIcon::Search, Some("ctrl-h")),
                     ("goto_line", "editor: go to line", "jump to line or line:col", PaletteIcon::Lines, Some("ctrl-g")),
+                    ("outline", "outline: go to symbol", "jump to heading function key or declaration", PaletteIcon::Lines, Some("ctrl-shift-o")),
+                    ("json_format", "json: format (pretty print)", "validate and pretty-print json buffer", PaletteIcon::Language, None),
+                    ("json_minify", "json: minify", "validate and compact json to one line", PaletteIcon::Language, None),
                     ("reopen_tab", "pane: reopen closed tab", "restore most recently closed tab", PaletteIcon::Recent, Some("ctrl-shift-t")),
                     ("pin", "pane: toggle pin tab", "pin or unpin active tab", PaletteIcon::Pin, Some("ctrl-.")),
                     ("rename", "note: rename and tags", "edit note title and tags", PaletteIcon::Rename, Some("f2")),
@@ -3093,6 +3235,31 @@ impl Workspace {
                     })
                     .collect()
             }
+            PaletteKind::Outline => {
+                let Some(tab) = self.active_tab() else {
+                    return Vec::new();
+                };
+                let lang = tab.meta.effective_language();
+                let text = tab.editor.read(cx).value();
+                let entries = zpad_core::extract_outline(text.as_ref(), lang);
+                entries
+                    .into_iter()
+                    .filter_map(|e| {
+                        let m = fuzzy_match(q, &format!("{} {}", e.label, e.kind))?;
+                        Some(PaletteItem {
+                            id: e.line.to_string(),
+                            label: e.label,
+                            subtitle: format!("Ln {}", e.line),
+                            icon: PaletteIcon::Lines,
+                            language: None,
+                            shortcut: None,
+                            badge: Some(e.kind.to_string()),
+                            active: false,
+                            score: m.score,
+                        })
+                    })
+                    .collect()
+            }
             PaletteKind::RenameMeta | PaletteKind::GoToLine => Vec::new(),
         };
         items.sort_by_key(|a| std::cmp::Reverse(a.score));
@@ -3137,12 +3304,16 @@ impl Workspace {
                     .find(|l| format!("{l:?}") == item_id)
                 {
                     let kit_name = language_to_kit_name(lang);
+                    let active_id = self.active_tab_id;
                     if let Some(tab) = self.active_tab_mut() {
                         tab.meta.language = Some(lang);
                         tab.editor.update(cx, |s, cx| s.set_highlighter(kit_name, cx));
                         if !lang.supports_preview() {
                             tab.meta.view_mode = ViewMode::Raw;
                         }
+                    }
+                    if let Some(id) = active_id {
+                        self.validate_tab_json(id, cx);
                     }
                     self.palette = None;
                     self.persist_index();
@@ -3195,6 +3366,9 @@ impl Workspace {
                     "find" => self.open_find_bar(false, window, cx),
                     "replace" => self.open_find_bar(true, window, cx),
                     "goto_line" => self.open_palette(PaletteKind::GoToLine, window, cx),
+                    "outline" => self.open_palette(PaletteKind::Outline, window, cx),
+                    "json_format" => self.format_active_json(true, window, cx),
+                    "json_minify" => self.format_active_json(false, window, cx),
                     "reopen_tab" => self.reopen_closed_tab(window, cx),
                     "themes" => self.open_palette(PaletteKind::Themes, window, cx),
                     "pin" => {
@@ -3290,6 +3464,21 @@ impl Workspace {
                     self.palette = None;
                     self.set_theme_preset_and_mode(preset, mode, window, cx);
                     self.focus_active_editor(window, cx);
+                }
+            }
+            PaletteKind::Outline => {
+                if let Ok(line_1) = item_id.parse::<usize>() {
+                    let line_0 = line_1.saturating_sub(1);
+                    if let Some(tab) = self.active_tab_mut() {
+                        tab.meta.view_mode = ViewMode::Raw;
+                        tab.editor.update(cx, |s, cx| {
+                            s.set_cursor_position(Position::new(line_0 as u32, 0), window, cx);
+                        });
+                    }
+                    self.palette = None;
+                    self.focus_active_editor(window, cx);
+                    self.flash(format!("Jumped to line {line_1}"));
+                    cx.notify();
                 }
             }
             PaletteKind::RenameMeta | PaletteKind::GoToLine => {}

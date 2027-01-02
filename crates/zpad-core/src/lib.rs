@@ -3,6 +3,7 @@ pub mod error;
 pub mod fuzzy;
 pub mod hotkey;
 pub mod language;
+pub mod outline;
 pub mod settings;
 pub mod tab;
 pub mod text_util;
@@ -13,6 +14,7 @@ pub use error::{FileIoError, StorageError};
 pub use fuzzy::{FuzzyMatch, fuzzy_match};
 pub use hotkey::{GlobalHotkeyAction, GlobalHotkeyChord, HotkeyError, HotkeyParseError};
 pub use language::LanguageId;
+pub use outline::{OutlineEntry, extract_outline};
 pub use settings::{KeymapConfig, Settings, ThemeMode, ThemePreset, WindowBounds};
 pub use tab::{BinEntry, Freshness, Tab, TabId, TabMeta, TabsIndex, ViewMode, compute_freshness};
 pub use text_util::{

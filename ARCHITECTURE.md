@@ -63,6 +63,7 @@ z-pad/
     │       ├── fuzzy.rs           # Subsequence fuzzy matcher
     │       ├── hotkey.rs          # GlobalHotkeyAction & GlobalHotkeyChord parser/validator
     │       ├── language.rs        # LanguageId detection & metadata
+    │       ├── outline.rs         # Single-file symbol/heading outline extractor
     │       ├── settings.rs        # Settings, ThemeMode, ThemePreset, WindowBounds, KeymapConfig
     │       ├── tab.rs             # TabId, TabMeta, Tab, TabsIndex, BinEntry, Freshness, ViewMode
     │       ├── text_util.rs       # Line/col parsing, filename sanitization, Windows verbatim path helpers
@@ -102,7 +103,8 @@ z-pad/
 - **Markdown Preview (`TextView::markdown`):** Selectable, scrollable preview toggled via `Ctrl+M` with interactive task-list checkboxes (`on_task_toggle`) writing back to the underlying `EditorState`.
 - **Window Chrome & Layout:** Optional `TitleBar` (`show_title_bar`). When hidden, the Z Pad logo menu merges into the left side of the tab bar (`as_title_bar`). Built on `TitleBar::window_options()` for native drag, double-click maximize, Aero Snap, DPI resize borders, and min size `520x360`.
 - **Tabs & History:** Pinned/unpinned underline tabs with overflow menu, drag-reorder (pinned boundary guarded), middle-click close, per-tab close button, dirty/lossy/conflict dots, right-click context menu, and a recently-closed stack (`MAX_CLOSED_TABS = 20`, `Ctrl+Shift+T`).
-- **Palettes & Overlays (`PaletteKind`):** `Notes` (`Ctrl+P`), `Commands` (`Ctrl+K`), `Recent` (`Ctrl+R`), `Bin` (`Ctrl+Shift+D`, `Delete` key support), `RenameMeta` (`F2`), `GoToLine` (`Ctrl+G`), `Languages`, `Encodings`, `Eols`, and `Themes`, plus the quit-confirmation overlay and update banner.
+- **Palettes & Overlays (`PaletteKind`):** `Notes` (`Ctrl+P`), `Commands` (`Ctrl+K`), `Recent` (`Ctrl+R`), `Bin` (`Ctrl+Shift+D`, `Delete` key support), `Outline` (`Ctrl+Shift+O`), `RenameMeta` (`F2`), `GoToLine` (`Ctrl+G`), `Languages`, `Encodings`, `Eols`, and `Themes`, plus the close/quit-confirmation overlay and update banner.
+- **JSON helpers:** Pure `serde_json` pretty-print, minify, and debounced inline syntax-error diagnostics via `EditorState::diagnostics_mut()` (zero LSP).
 - **Themes & Fonts:** Two upstream theme presets — **Vercel** (default) and **One** — each with Dark and Light variants (`ThemeMode`: `System`, `Dark`, `Light`). Live OS appearance observer updates `System` mode and syncs Windows DWM chrome. Embedded `Geist` (`Regular`/`Medium`/`SemiBold`/`Bold`/`Italic`/`BoldItalic`) and `Geist Mono` variable fonts with clamped independent editor and UI zoom.
 - **Live Verification Driver:** Optional `driver` Cargo feature (`gpui-kit/driver`) enables in-process D3D11 screenshot and input automation in debug builds; omitted from release builds.
 
@@ -129,7 +131,7 @@ Stored under `%APPDATA%\z-pad-gpui\` (release) or `%APPDATA%\z-pad-gpui-dev\` (d
   - `soft_wrap` (`true`), `show_whitespace` (`false`), `line_numbers` (`true`), `spell_check` (`false`), `show_title_bar` (`true`)
   - `global_hotkey_enabled` (`true`), `global_hotkey` (`"Alt+L"`)
   - `window_bounds` (validated on-screen via `MonitorFromRect`), `recent_files` (max `30`)
-- `keymap.json`: optional `bindings` map (`action_name -> key_chord`) overriding defaults for `new_note`, `open_file`, `save`, `save_as`, `close_tab`, `close_all_tabs`, `clear_content`, `copy_tab_path`, `toggle_pin`, `toggle_soft_wrap`, `toggle_preview`, `notes_palette`, `command_palette`, `recent_palette`, `bin_palette`, `cycle_theme`, and `quit`.
+- `keymap.json`: optional `bindings` map (`action_name -> key_chord`) covering all actions in `crates/zpad-app/src/actions.rs`.
 
 ### Default Shortcuts
 
@@ -149,7 +151,7 @@ Stored under `%APPDATA%\z-pad-gpui\` (release) or `%APPDATA%\z-pad-gpui-dev\` (d
 | `Ctrl+M` | Toggle Markdown preview |
 | `Alt+Z` | Toggle soft wrap |
 | `Ctrl+F` / `Ctrl+H` | Find / Replace |
-| `Ctrl+G` | Go to line |
+| `Ctrl+G` / `Ctrl+Shift+O` | Go to line / Go to symbol (outline) |
 | `Ctrl+P` / `Ctrl+K` / `Ctrl+R` / `Ctrl+Shift+D` | Notes / Commands / Recent / Trash Bin palette |
 | `F2` | Rename note & edit tags |
 | `Ctrl+=` (`+`) / `Ctrl+-` / `Ctrl+0` | Editor zoom in / out / reset zoom & window bounds |

@@ -1273,6 +1273,9 @@ fn bind_actions<E: InteractiveElement>(el: E, cx: &mut Context<Workspace>) -> E 
         .on_action(cx.listener(|this, _: &ToggleBinPalette, window, cx| {
             this.open_palette(PaletteKind::Bin, window, cx);
         }))
+        .on_action(cx.listener(|this, _: &ToggleOutlinePalette, window, cx| {
+            this.open_palette(PaletteKind::Outline, window, cx);
+        }))
         .on_action(cx.listener(|this, _: &ToggleRenameModal, window, cx| {
             this.open_palette(PaletteKind::RenameMeta, window, cx);
         }))
@@ -1303,6 +1306,12 @@ fn bind_actions<E: InteractiveElement>(el: E, cx: &mut Context<Workspace>) -> E 
         .on_action(cx.listener(|this, _: &UiZoomReset, _, cx| this.adjust_ui_zoom(0.0, true, cx)))
         .on_action(cx.listener(|this, _: &FoldAll, window, cx| this.fold_active_all(window, cx)))
         .on_action(cx.listener(|this, _: &UnfoldAll, window, cx| this.unfold_active_all(window, cx)))
+        .on_action(cx.listener(|this, _: &FormatJson, window, cx| {
+            this.format_active_json(true, window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &MinifyJson, window, cx| {
+            this.format_active_json(false, window, cx);
+        }))
         .on_action(cx.listener(|this, _: &DeleteNoteToBin, window, cx| {
             if let Some(id) = this.active_tab_id {
                 this.delete_to_bin(id, window, cx);
@@ -4387,6 +4396,7 @@ impl Workspace {
             PaletteKind::Themes => ("Theme Selector", icons::SETTINGS),
             PaletteKind::RenameMeta => ("Rename & Tags", icons::EDIT),
             PaletteKind::GoToLine => ("Go to Line", icons::HASH),
+            PaletteKind::Outline => ("Go to Symbol", icons::SIDEBAR_LIST),
         };
         let count_label = if items.len() == 1 {
             "1 item".to_string()
