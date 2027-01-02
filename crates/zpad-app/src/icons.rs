@@ -99,12 +99,30 @@ pub fn file_icon_spec(lang: LanguageId, is_file: bool, tokens: ZedTokens) -> (&'
         LanguageId::Json | LanguageId::Toml | LanguageId::Yaml => (FILE_CONFIG, tokens.icon_json),
         LanguageId::JavaScript
         | LanguageId::TypeScript
+        | LanguageId::Tsx
         | LanguageId::Html
         | LanguageId::Css
+        | LanguageId::Astro
+        | LanguageId::Svelte
         | LanguageId::Python
+        | LanguageId::Go
+        | LanguageId::C
+        | LanguageId::Cpp
+        | LanguageId::CSharp
+        | LanguageId::Java
+        | LanguageId::Kotlin
+        | LanguageId::Swift
+        | LanguageId::Zig
+        | LanguageId::Lua
+        | LanguageId::Php
+        | LanguageId::Ruby
         | LanguageId::Shell
         | LanguageId::PowerShell
         | LanguageId::Sql
+        | LanguageId::GraphQL
+        | LanguageId::Proto
+        | LanguageId::CMake
+        | LanguageId::Make
         | LanguageId::Diff => (FILE_CODE, tokens.icon_code),
         LanguageId::PlainText => (FILE_GENERIC, tokens.icon_muted),
     }

@@ -68,6 +68,123 @@ pub fn parse_line_col(raw: &str, line_count: usize) -> Option<(usize, usize)> {
     Some((line_1.clamp(1, line_count), col_1.max(1)))
 }
 
+/// Detects `(tab_size, hard_tabs)` from the leading whitespace of up to 500
+/// indented lines. Falls back to `(default_tab_size, false)` when inconclusive.
+pub fn detect_indent(text: &str, default_tab_size: usize) -> (usize, bool) {
+    let fallback = default_tab_size.clamp(1, 8);
+    let mut tab_lines = 0usize;
+    let mut space_lines = 0usize;
+    let mut prev_spaces = 0usize;
+    let mut diff_counts = [0usize; 9]; // indices 2, 4, 8 used
+    let mut abs_counts = [0usize; 9];
+    let mut scanned = 0usize;
+
+    for line in text.lines() {
+        if scanned >= 500 {
+            break;
+        }
+        let trimmed_start = line.trim_start_matches([' ', '\t']);
+        if trimmed_start.is_empty() || trimmed_start.len() == line.len() {
+            continue;
+        }
+        // Skip typical block-comment continuation lines like ` * foo`
+        if trimmed_start.starts_with('*') && line.starts_with(' ') {
+            continue;
+        }
+        scanned += 1;
+        if line.starts_with('\t') {
+            tab_lines += 1;
+            prev_spaces = 0;
+            continue;
+        }
+        let spaces = line.bytes().take_while(|b| *b == b' ').count();
+        space_lines += 1;
+        let diff = spaces.abs_diff(prev_spaces);
+        prev_spaces = spaces;
+        for step in [2usize, 4, 8] {
+            if diff == step {
+                diff_counts[step] += 1;
+            }
+            if spaces > 0 && spaces % step == 0 {
+                abs_counts[step] += 1;
+            }
+        }
+    }
+
+    if tab_lines == 0 && space_lines == 0 {
+        return (fallback, false);
+    }
+    if tab_lines > space_lines {
+        return (fallback, true);
+    }
+
+    let best_diff = [2usize, 4, 8]
+        .into_iter()
+        .filter(|s| diff_counts[*s] > 0)
+        .max_by_key(|s| (diff_counts[*s], *s));
+    if let Some(step) = best_diff {
+        return (step, false);
+    }
+    // Fall back to largest clean divisor across indented lines.
+    if abs_counts[4] > 0 && abs_counts[4] == space_lines {
+        return (4, false);
+    }
+    if abs_counts[2] > 0 && abs_counts[2] == space_lines {
+        return (2, false);
+    }
+    if abs_counts[8] > 0 && abs_counts[8] == space_lines {
+        return (8, false);
+    }
+    (fallback, false)
+}
+
+/// Converts only leading whitespace on each line between tabs and spaces.
+pub fn convert_leading_indent(text: &str, tab_size: usize, to_tabs: bool) -> String {
+    let width = tab_size.clamp(1, 8);
+    let mut out = String::with_capacity(text.len());
+    for (idx, chunk) in text.split_inclusive('\n').enumerate() {
+        let _ = idx;
+        let (line, nl) = match chunk.strip_suffix('\n') {
+            Some(l) => (l, "\n"),
+            None => (chunk, ""),
+        };
+        let mut col = 0usize;
+        let mut prefix_bytes = 0usize;
+        for b in line.bytes() {
+            match b {
+                b' ' => {
+                    col += 1;
+                    prefix_bytes += 1;
+                }
+                b'\t' => {
+                    col += width - (col % width);
+                    prefix_bytes += 1;
+                }
+                _ => break,
+            }
+        }
+        if prefix_bytes > 0 {
+            if to_tabs {
+                let tabs = col / width;
+                let rem = col % width;
+                for _ in 0..tabs {
+                    out.push('\t');
+                }
+                for _ in 0..rem {
+                    out.push(' ');
+                }
+            } else {
+                for _ in 0..col {
+                    out.push(' ');
+                }
+            }
+        }
+        out.push_str(&line[prefix_bytes..]);
+        out.push_str(nl);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,5 +223,23 @@ mod tests {
             Path::new(r"C:\Temp\Note.md"),
             Path::new(r"c:/temp/note.md")
         ));
+    }
+
+    #[test]
+    fn detect_indent_identifies_tabs_and_space_widths() {
+        assert_eq!(detect_indent("no indent\nplain\n", 4), (4, false));
+        assert_eq!(detect_indent("fn a() {\n\tif x {\n\t\treturn;\n\t}\n}\n", 4), (4, true));
+        assert_eq!(detect_indent("{\n  \"a\": {\n    \"b\": 1\n  }\n}\n", 4), (2, false));
+        assert_eq!(detect_indent("def f():\n    if x:\n        pass\n", 2), (4, false));
+    }
+
+    #[test]
+    fn convert_leading_indent_preserves_inner_whitespace_and_newlines() {
+        let tabbed = "fn a() {\n\tlet s = \"a\tb\";\n\t\tx();\n}";
+        let spaced = convert_leading_indent(tabbed, 4, false);
+        assert_eq!(spaced, "fn a() {\n    let s = \"a\tb\";\n        x();\n}");
+        let back = convert_leading_indent(&spaced, 4, true);
+        assert_eq!(back, tabbed);
+        assert_eq!(convert_leading_indent("  a\n    b\n", 4, true), "  a\n\tb\n");
     }
 }

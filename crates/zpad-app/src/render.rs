@@ -1300,6 +1300,8 @@ fn bind_actions<E: InteractiveElement>(el: E, cx: &mut Context<Workspace>) -> E 
         .on_action(cx.listener(|this, _: &UiZoomIn, _, cx| this.adjust_ui_zoom(1.0, false, cx)))
         .on_action(cx.listener(|this, _: &UiZoomOut, _, cx| this.adjust_ui_zoom(-1.0, false, cx)))
         .on_action(cx.listener(|this, _: &UiZoomReset, _, cx| this.adjust_ui_zoom(0.0, true, cx)))
+        .on_action(cx.listener(|this, _: &FoldAll, window, cx| this.fold_active_all(window, cx)))
+        .on_action(cx.listener(|this, _: &UnfoldAll, window, cx| this.unfold_active_all(window, cx)))
         .on_action(cx.listener(|this, _: &DeleteNoteToBin, window, cx| {
             if let Some(id) = this.active_tab_id {
                 this.delete_to_bin(id, window, cx);

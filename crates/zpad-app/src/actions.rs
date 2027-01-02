@@ -45,6 +45,8 @@ gpui_kit::actions!(
         UiZoomIn,
         UiZoomOut,
         UiZoomReset,
+        FoldAll,
+        UnfoldAll,
         DeleteNoteToBin,
         Dismiss,
         Quit,

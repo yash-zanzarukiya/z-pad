@@ -67,13 +67,31 @@ pub fn language_to_kit_name(lang: LanguageId) -> &'static str {
         LanguageId::Yaml => "yaml",
         LanguageId::JavaScript => "javascript",
         LanguageId::TypeScript => "typescript",
+        LanguageId::Tsx => "tsx",
         LanguageId::Html => "html",
         LanguageId::Css => "css",
+        LanguageId::Astro => "astro",
+        LanguageId::Svelte => "svelte",
         LanguageId::Rust => "rust",
         LanguageId::Python => "python",
+        LanguageId::Go => "go",
+        LanguageId::C => "c",
+        LanguageId::Cpp => "cpp",
+        LanguageId::CSharp => "csharp",
+        LanguageId::Java => "java",
+        LanguageId::Kotlin => "kotlin",
+        LanguageId::Swift => "swift",
+        LanguageId::Zig => "zig",
+        LanguageId::Lua => "lua",
+        LanguageId::Php => "php",
+        LanguageId::Ruby => "ruby",
         LanguageId::Shell => "bash",
         LanguageId::PowerShell => "powershell",
         LanguageId::Sql => "sql",
+        LanguageId::GraphQL => "graphql",
+        LanguageId::Proto => "proto",
+        LanguageId::CMake => "cmake",
+        LanguageId::Make => "make",
         LanguageId::Diff => "diff",
     }
 }
@@ -88,6 +106,7 @@ pub struct OpenTab {
     pub conflict: bool,
     pub stale: bool,
     pub content_dirty_disk: bool,
+    pub indent: (usize, bool),
     _sub: Subscription,
 }
 
@@ -324,6 +343,7 @@ fn create_editor_state(
     lang: LanguageId,
     readonly: bool,
     settings: &Settings,
+    indent: Option<(usize, bool)>,
     spell_checker: &ZpadSpellChecker,
     tab_id: TabId,
     window: &mut Window,
@@ -335,6 +355,7 @@ fn create_editor_state(
     let soft_wrap = settings.soft_wrap;
     let show_ws = settings.show_whitespace;
     let spell_on = settings.spell_check;
+    let (tab_size, hard_tabs) = indent.unwrap_or((settings.tab_size, false));
 
     let editor = cx.new(|cx| {
         EditorState::new(window, cx)
@@ -344,8 +365,8 @@ fn create_editor_state(
             .soft_wrap(soft_wrap)
             .show_whitespaces(show_ws)
             .tab_size(TabSize {
-                tab_size: settings.tab_size,
-                hard_tabs: false,
+                tab_size,
+                hard_tabs,
             })
             .default_value(content_owned)
     });
@@ -466,11 +487,11 @@ impl Workspace {
             },
         );
 
-        let mut status_flash = None;
+        let mut startup_flash = None;
         let loaded_index = match store.load_tabs_index() {
             LoadedTabsIndex::Clean(idx) => idx,
             LoadedTabsIndex::Corrupt { index, backup_path } => {
-                status_flash = Some(format!(
+                startup_flash = Some(format!(
                     "Recovered corrupt tabs.json → {}",
                     backup_path
                         .file_name()
@@ -514,19 +535,32 @@ impl Workspace {
             _input_subs: vec![pal_sub, rt_sub, rtag_sub, find_sub, replace_sub],
             focus_handle: cx.focus_handle(),
             spell_checker: ZpadSpellChecker::new(),
-            status_flash,
+            status_flash: None,
             status_flash_until_ms: None,
             pending_persist_at_ms: None,
         };
+
+        if let Some(msg) = startup_flash {
+            ws.flash(msg);
+        }
 
         for meta in loaded_index.tabs {
             if let Some(path) = &meta.file_path {
                 match read_file_encoded(path) {
                     Ok(opened) => {
-                        let lang = meta
-                            .language
-                            .unwrap_or_else(|| LanguageId::from_path(path));
+                        let detected = LanguageId::from_path(path);
+                        let lang = match meta.language {
+                            // Upgrade legacy persisted .tsx/.jsx tabs that were saved as TS/JS.
+                            Some(LanguageId::TypeScript | LanguageId::JavaScript)
+                                if detected == LanguageId::Tsx =>
+                            {
+                                LanguageId::Tsx
+                            }
+                            Some(l) => l,
+                            None => detected,
+                        };
                         let mut m = meta;
+                        m.language = Some(lang);
                         m.file_encoding = Some(opened.encoding);
                         m.file_eol = Some(opened.eol);
                         m.decoded_lossy = opened.lossy;
@@ -536,11 +570,13 @@ impl Workspace {
                             m.synced_mtime = opened.mtime;
                             m.is_dirty = false;
                         }
+                        let indent = zpad_core::detect_indent(&opened.text, ws.settings.tab_size);
                         let (editor, spell_decorations, sub) = create_editor_state(
                             &opened.text,
                             lang,
                             opened.lossy,
                             &ws.settings,
+                            Some(indent),
                             &ws.spell_checker,
                             m.id,
                             window,
@@ -556,6 +592,7 @@ impl Workspace {
                             conflict,
                             stale,
                             content_dirty_disk: false,
+                            indent,
                             _sub: sub,
                         });
                     }
@@ -568,13 +605,14 @@ impl Workspace {
                             lang,
                             meta.decoded_lossy,
                             &ws.settings,
+                            None,
                             &ws.spell_checker,
                             meta.id,
                             window,
                             cx,
                         );
                         if !never_saved && ws.status_flash.is_none() {
-                            ws.status_flash = Some(format!("Open failed: {err}"));
+                            ws.flash(format!("Open failed: {err}"));
                         }
                         let (pristine, saved_enc, saved_eol, stale) = if never_saved {
                             (
@@ -596,6 +634,7 @@ impl Workspace {
                             conflict: false,
                             stale,
                             content_dirty_disk: false,
+                            indent: (ws.settings.tab_size, false),
                             _sub: sub,
                         });
                     }
@@ -608,6 +647,7 @@ impl Workspace {
                     lang,
                     false,
                     &ws.settings,
+                    None,
                     &ws.spell_checker,
                     meta.id,
                     window,
@@ -623,6 +663,7 @@ impl Workspace {
                     conflict: false,
                     stale: false,
                     content_dirty_disk: false,
+                    indent: (ws.settings.tab_size, false),
                     _sub: sub,
                 });
             }
@@ -642,6 +683,7 @@ impl Workspace {
                 LanguageId::Markdown,
                 false,
                 &ws.settings,
+                None,
                 &ws.spell_checker,
                 id,
                 window,
@@ -657,6 +699,7 @@ impl Workspace {
                 conflict: false,
                 stale: false,
                 content_dirty_disk: true,
+                indent: (ws.settings.tab_size, false),
                 _sub: sub,
             });
             ws.active_tab_id = Some(id);
@@ -836,6 +879,7 @@ impl Workspace {
             LanguageId::Markdown,
             false,
             &self.settings,
+            None,
             &self.spell_checker,
             id,
             window,
@@ -851,6 +895,7 @@ impl Workspace {
             conflict: false,
             stale: false,
             content_dirty_disk: true,
+            indent: (self.settings.tab_size, false),
             _sub: sub,
         });
         self.active_tab_id = Some(id);
@@ -939,6 +984,7 @@ impl Workspace {
                 lang,
                 false,
                 &self.settings,
+                None,
                 &self.spell_checker,
                 id,
                 window,
@@ -954,6 +1000,7 @@ impl Workspace {
                 conflict: false,
                 stale: false,
                 content_dirty_disk: true,
+                indent: (self.settings.tab_size, false),
                 _sub: sub,
             });
             self.active_tab_id = Some(id);
@@ -985,11 +1032,13 @@ impl Workspace {
                 meta.language = Some(lang);
                 let id = meta.id;
                 let lossy = opened.lossy;
+                let indent = zpad_core::detect_indent(&opened.text, self.settings.tab_size);
                 let (editor, spell_decorations, sub) = create_editor_state(
                     &opened.text,
                     lang,
                     lossy,
                     &self.settings,
+                    Some(indent),
                     &self.spell_checker,
                     id,
                     window,
@@ -1005,6 +1054,7 @@ impl Workspace {
                     conflict: false,
                     stale: false,
                     content_dirty_disk: true,
+                    indent,
                     _sub: sub,
                 });
                 self.active_tab_id = Some(id);
@@ -2005,6 +2055,7 @@ impl Workspace {
             LanguageId::Markdown,
             false,
             &self.settings,
+            None,
             &self.spell_checker,
             meta.id,
             window,
@@ -2020,6 +2071,7 @@ impl Workspace {
             conflict: false,
             stale: false,
             content_dirty_disk: true,
+            indent: (self.settings.tab_size, false),
             _sub: sub,
         });
         self.active_tab_id = Some(id);
@@ -2307,6 +2359,112 @@ impl Workspace {
         for id in ids {
             self.refresh_tab_spell_check(id, cx);
         }
+    }
+
+    pub fn fold_active_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.active_tab() {
+            tab.editor.update(cx, |s, cx| s.fold_all(cx));
+            self.flash("Folded all regions");
+        }
+        self.focus_active_editor(window, cx);
+        cx.notify();
+    }
+
+    pub fn unfold_active_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.active_tab() {
+            tab.editor.update(cx, |s, cx| s.unfold_all(cx));
+            self.flash("Unfolded all regions");
+        }
+        self.focus_active_editor(window, cx);
+        cx.notify();
+    }
+
+    pub fn fold_active_level(&mut self, level: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.active_tab() {
+            tab.editor.update(cx, |s, cx| s.fold_at_level(level, cx));
+            self.flash(format!("Folded to level {level}"));
+        }
+        self.focus_active_editor(window, cx);
+        cx.notify();
+    }
+
+    pub fn set_active_indent(
+        &mut self,
+        tab_size: usize,
+        hard_tabs: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self.active_tab_mut() {
+            tab.indent = (tab_size, hard_tabs);
+            tab.editor.update(cx, |s, cx| {
+                s.set_tab_size(
+                    TabSize {
+                        tab_size,
+                        hard_tabs,
+                    },
+                    cx,
+                );
+            });
+            let label = if hard_tabs {
+                format!("Indent: Tabs ({tab_size})")
+            } else {
+                format!("Indent: {tab_size} spaces")
+            };
+            self.flash(label);
+        }
+        self.focus_active_editor(window, cx);
+        cx.notify();
+    }
+
+    pub fn convert_active_indent(&mut self, to_tabs: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        if tab.meta.decoded_lossy {
+            self.flash("Read-only file — indent conversion blocked");
+            self.focus_active_editor(window, cx);
+            cx.notify();
+            return;
+        }
+        let tab_id = tab.meta.id;
+        let tab_size = tab.indent.0.max(1);
+        let editor = tab.editor.clone();
+        let current = editor.read(cx).value().to_string();
+        let converted = zpad_core::convert_leading_indent(&current, tab_size, to_tabs);
+        if converted != current {
+            editor.update(cx, |s, cx| {
+                s.set_tab_size(
+                    TabSize {
+                        tab_size,
+                        hard_tabs: to_tabs,
+                    },
+                    cx,
+                );
+                s.replace_all(converted, window, cx);
+            });
+            self.on_editor_changed(tab_id, cx);
+        } else {
+            editor.update(cx, |s, cx| {
+                s.set_tab_size(
+                    TabSize {
+                        tab_size,
+                        hard_tabs: to_tabs,
+                    },
+                    cx,
+                );
+            });
+        }
+        if let Some(t) = self.active_tab_mut() {
+            t.indent = (tab_size, to_tabs);
+        }
+        self.flash(if to_tabs {
+            format!("Converted indentation to tabs ({tab_size})")
+        } else {
+            format!("Converted indentation to spaces ({tab_size})")
+        });
+        self.focus_active_editor(window, cx);
+        cx.notify();
     }
 
     pub fn dispatch_editor_action(
@@ -2622,6 +2780,15 @@ impl Workspace {
                     ("copy_line_up", "editor: duplicate line up", "copy selected lines above", PaletteIcon::Lines, Some("shift-alt-up")),
                     ("copy_line_down", "editor: duplicate line down", "copy selected lines below", PaletteIcon::Lines, Some("shift-alt-down")),
                     ("delete_line", "editor: delete line", "delete current or selected lines", PaletteIcon::Trash, Some("ctrl-shift-k")),
+                    ("fold_all", "editor: fold all", "collapse all foldable regions", PaletteIcon::Lines, None),
+                    ("unfold_all", "editor: unfold all", "expand all folded regions", PaletteIcon::Lines, None),
+                    ("fold_l1", "editor: fold level 1", "collapse regions to level 1", PaletteIcon::Lines, None),
+                    ("fold_l2", "editor: fold level 2", "collapse regions to level 2", PaletteIcon::Lines, None),
+                    ("indent_2", "editor: indent with 2 spaces", "set active tab indent to 2 spaces", PaletteIcon::Whitespace, None),
+                    ("indent_4", "editor: indent with 4 spaces", "set active tab indent to 4 spaces", PaletteIcon::Whitespace, None),
+                    ("indent_tabs", "editor: indent with tabs", "set active tab to hard tabs", PaletteIcon::Whitespace, None),
+                    ("conv_spaces", "editor: convert indentation to spaces", "convert leading tabs to spaces", PaletteIcon::Whitespace, None),
+                    ("conv_tabs", "editor: convert indentation to tabs", "convert leading spaces to tabs", PaletteIcon::Whitespace, None),
                     ("title_bar", "view: toggle title bar", "show or hide top title bar", PaletteIcon::Lines, None),
                     ("lang", "language selector: toggle", "set syntax highlighting grammar", PaletteIcon::Language, None),
                     ("enc", "file: select encoding", "select file save encoding", PaletteIcon::Encoding, None),
@@ -2951,6 +3118,15 @@ impl Workspace {
                     "copy_line_up" => self.dispatch_editor_action(Box::new(CopyLineUp), window, cx),
                     "copy_line_down" => self.dispatch_editor_action(Box::new(CopyLineDown), window, cx),
                     "delete_line" => self.dispatch_editor_action(Box::new(DeleteLine), window, cx),
+                    "fold_all" => self.fold_active_all(window, cx),
+                    "unfold_all" => self.unfold_active_all(window, cx),
+                    "fold_l1" => self.fold_active_level(1, window, cx),
+                    "fold_l2" => self.fold_active_level(2, window, cx),
+                    "indent_2" => self.set_active_indent(2, false, window, cx),
+                    "indent_4" => self.set_active_indent(4, false, window, cx),
+                    "indent_tabs" => self.set_active_indent(self.settings.tab_size, true, window, cx),
+                    "conv_spaces" => self.convert_active_indent(false, window, cx),
+                    "conv_tabs" => self.convert_active_indent(true, window, cx),
                     "title_bar" => self.apply_editor_setting("title_bar", window, cx),
                     "lang" => self.open_palette(PaletteKind::Languages, window, cx),
                     "enc" => self.open_palette(PaletteKind::Encodings, window, cx),
