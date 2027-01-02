@@ -52,8 +52,8 @@ pub const SIDEBAR_LIST: &[u8] = include_bytes!("../../../assets/icons/zed/list_t
 
 // Minimal Zed-weight SVGs for items not shipped in Zed's `assets/icons/`
 pub const ZPAD_MARK: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
-  <rect x="1.75" y="1.75" width="12.5" height="12.5" rx="2.25" stroke="currentColor" stroke-width="1.25"/>
-  <path d="M5 5.25H11L5 10.75H11" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M1.65 15.05V0.95H13.15L11.85 3.85H10.55L11.4 2.1H2.8V13.9H13.2V5.95H11.85L12.35 4.85H14.35V15.05H1.65Z" fill="currentColor"/>
+  <path d="M5.45 4.7H10.85L10.35 5.9L7.1 9.95H10.05L9.55 11.15H4.25L4.75 9.95L8.05 5.9H4.95L5.45 4.7Z" fill="currentColor"/>
 </svg>"#;
 
 pub const MINUS: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
